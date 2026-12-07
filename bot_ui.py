@@ -1,23 +1,16 @@
-"""Интерфейс Telegram-бота сторожа: меню, карточка печати, катушки кнопками, добавление катушки по шагам.
-
-Использует Bot API 10.x: sendRichMessage (таблицы, заголовки), цветные кнопки (style), при ошибке —
-обычный текст. Состояние мастера добавления — в памяти (после перезапуска начинается заново).
-"""
 import html, json, os, re, threading, time, urllib.error, urllib.request
 from datetime import datetime
 import filament
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TG_FILE = os.path.join(HERE, 'telegram.json')
-CARD_FILE = os.path.join(HERE, '.card.json')   # какое сообщение — живая карточка печати
+CARD_FILE = os.path.join(HERE, '.card.json')
 
-# кнопки нижнего меню -> команда
 MENU = {'📊 Статус': '/status', '📷 Фото': '/photo', '🧵 Катушки': '/spools', '📈 Расход': '/stats'}
 MENU_KB = {'keyboard': [[{'text': '📊 Статус'}, {'text': '📷 Фото'}], [{'text': '🧵 Катушки'}, {'text': '📈 Расход'}]],
            'resize_keyboard': True, 'is_persistent': True, 'input_field_placeholder': 'Вопрос про печать или кнопка'}
 
 TYPES = ['PLA Basic', 'PLA Matte', 'PLA Silk', 'PETG']
-# название -> HEX (цвета Bambu, где есть)
 COLORS = {'чёрный': '000000', 'белый': 'FFFFFF', 'серый': '8E9089', 'красный': 'C12E1F', 'оранжевый': 'FF6A13',
           'жёлтый': 'F4EE2A', 'зелёный': '00AE42', 'голубой': '6FCAEF', 'синий': '0A2989', 'фиолетовый': '5E43B7',
           'розовый': 'F55A74', 'коричневый': '9D432C', 'бежевый': 'F7E6DE'}
@@ -33,7 +26,6 @@ def esc(s):
 
 
 def dot(hexc):
-    """Кружок-эмодзи, ближайший к цвету катушки."""
     try:
         r, g, b = (int(hexc[i:i + 2], 16) for i in (0, 2, 4))
     except (ValueError, TypeError):
@@ -62,12 +54,11 @@ class UI:
     def __init__(self, watch, log, telegram):
         self.w = watch; self.log = log; self.telegram = telegram
         self.tg = json.load(open(TG_FILE)); self.chat = self.tg['chat_id']
-        self.wiz = None            # мастер: {'step', 'type', 'color', 'grams', 'name'} или {'step': 'weigh', 'id'}
+        self.wiz = None
         self.card_widget = False; self.spools_mid = None
         self.card = self._load_card()
         self.card_text = None; self.card_lock = threading.Lock()
 
-    # ---------- Telegram API ----------
     def api(self, method, data, timeout=20):
         req = urllib.request.Request(f'https://api.telegram.org/bot{self.tg["token"]}/{method}',
                                      json.dumps(data).encode(), {'Content-Type': 'application/json'})
@@ -85,7 +76,6 @@ class UI:
             self.log('Telegram', method, ':', e); return {'ok': False, 'description': str(e)}
 
     def rich(self, html_body, kb=None, plain=None, edit=None):
-        """Rich-сообщение (или правка edit=message_id). Если Telegram не принял — обычный текст."""
         d = {'chat_id': self.chat, 'rich_message': {'html': html_body}}
         if kb is not None: d['reply_markup'] = kb
         if edit:
@@ -108,9 +98,7 @@ class UI:
         if t: d['text'] = t; d['show_alert'] = alert
         self.api('answerCallbackQuery', d)
 
-    # ---------- HTML-виджеты (Bot API 10.4) ----------
     def widget(self, name, data):
-        """Шлёт виджет widgets/<name>.html с chat_data. Возвращает message_id или None."""
         try:
             htm = open(os.path.join(HERE, 'widgets', name + '.html')).read()
         except OSError:
@@ -124,7 +112,6 @@ class UI:
 
     @staticmethod
     def fit(obj, shrink):
-        """JSON не длиннее 1024 байт: укорачивает строки функцией shrink, пока не влезет."""
         for n in (60, 40, 24, 14, 8):
             t = json.dumps(shrink(obj, n), ensure_ascii=False, separators=(',', ':'))
             if len(t.encode()) <= 1024: return t
@@ -143,7 +130,7 @@ class UI:
             if g: d['g'] = f'~{g * pct / 100:.0f} из {g:.0f} г'
         try:
             last = open(os.path.join(HERE, 'verdicts.log')).read().strip().splitlines()[-1].split('\t')
-            d['c'] = [last[1], last[0][11:16], last[2]]
+            if self.fresh_verdict(last): d['c'] = [last[1], last[0][11:16], last[2]]
         except (OSError, IndexError):
             pass
         sp = filament.active(filament.load(), st.get('vt_tray'))
@@ -162,7 +149,6 @@ class UI:
         return self.fit(o, lambda o, n: {'a': o['a'], 's': [[x[0], x[1][:n]] + x[2:] for x in o['s']]})
 
     def sync_spools(self):
-        """После любой правки катушек — обновить последний виджет катушек и карточку."""
         if self.spools_mid: self.widget_data(self.spools_mid, self.spools_data())
         self.card_text = None; self.refresh_card()
 
@@ -211,15 +197,17 @@ class UI:
         if mid != self.spools_mid: self.spools_mid = mid
         self.sync_spools()
 
+    def fresh_verdict(self, last):
+        start = (self.w.job or {}).get('start')
+        return not start or last[0].replace(' ', 'T') >= start
+
     def printing(self):
-        """(задача, %) если идёт печать, иначе (None, None) — для учёта смены катушки посреди печати."""
         st = self.w.state
         if st.get('gcode_state') in ('RUNNING', 'PAUSE', 'PREPARE') and st.get('subtask_name'):
             return st['subtask_name'], st.get('mc_percent') or 0
         return None, None
 
     def left(self, sp):
-        """Остаток катушки с учётом уже напечатанной части текущей печати."""
         task, pct = self.printing(); g = self.w.job and self.w.job.get('grams')
         if not task or not g or (self.w.job or {}).get('done'): return sp['remaining_g']
         return sp['remaining_g'] - filament.used_now(task, g, pct, sp['id'])
@@ -234,7 +222,6 @@ class UI:
             {'command': 'stats', 'description': 'расход филамента'},
             {'command': 'help', 'description': 'что умею'}]})
 
-    # ---------- карточка печати ----------
     def _load_card(self):
         try:
             c = json.load(open(CARD_FILE)); self.card_widget = c.get('widget', False); return c.get('id')
@@ -267,6 +254,8 @@ class UI:
         try:
             if gs not in ('RUNNING', 'PAUSE', 'PREPARE'): raise IndexError
             last = open(os.path.join(HERE, 'verdicts.log')).read().strip().splitlines()[-1].split('\t')
+            if not self.fresh_verdict(last):
+                rows.append(('Codex', '⏳ эту печать ещё не проверял')); raise IndexError
             icon = {'ok': '✅', 'suspect': '⚠️', 'fail': '❌'}.get(last[1], '❔')
             age = (datetime.now() - datetime.fromisoformat(last[0].replace(' ', 'T'))).total_seconds()
             if gs == 'RUNNING' and age > 600:
@@ -308,7 +297,6 @@ class UI:
                 self.api('pinChatMessage', {'chat_id': self.chat, 'message_id': mid, 'disable_notification': True})
 
     def refresh_card(self):
-        """Вызывается из главного цикла: правит живую карточку, если что-то поменялось."""
         if not self.card: return
         with self.card_lock:
             if self.card_widget:
@@ -323,7 +311,6 @@ class UI:
             elif 'not found' in r.get('description', '') or "can't be edited" in r.get('description', ''):
                 self.card = None
 
-    # ---------- катушки ----------
     def spools_html(self):
         d = filament.load(); a = filament.active(d, self.w.state.get('vt_tray'))
         if not d['spools']:
@@ -365,7 +352,6 @@ class UI:
               [btn('← Все катушки', 'spools')]]
         self.rich(body, {'inline_keyboard': [r for r in kb if r]}, plain=filament.label(s), edit=edit)
 
-    # ---------- мастер «новая катушка» ----------
     def wiz_step(self, edit=None):
         z = self.wiz; s = z['step']
         got = ''.join(f'<p>{k}: <b>{esc(v)}</b></p>' for k, v in
@@ -386,7 +372,7 @@ class UI:
         elif s == 'name':
             q = 'Как назвать? Напиши (например «Blueberry») или пропусти.'
             kb = [[btn('Пропустить', 'wz:n:', 'primary')], cancel]
-        else:  # confirm
+        else:
             q = f'Название: <b>{esc(z.get("name") or "—")}</b>. Добавить?'
             kb = [[btn('✅ Добавить', 'wz:ok', 'success')], cancel]
         body = f'<h3>➕ Новая катушка</h3>{got}<p>{q}</p>'
@@ -401,7 +387,6 @@ class UI:
         self.wiz['step'] = 'confirm'
 
     def wiz_text(self, t):
-        """Текст во время мастера. True — текст съеден мастером."""
         z = self.wiz; s = z['step']
         if s == 'rename':
             self.wiz = None
@@ -439,7 +424,6 @@ class UI:
         d = filament.load(); d['active'] = d.get('active') or sid; filament.save(d)
         return sid
 
-    # ---------- статистика ----------
     def stats_html(self, days=30):
         rs = filament.rows(days)
         if not rs: return f'<h3>📈 Расход за {days} дн.</h3><p>Печатей не записано.</p>'
@@ -465,9 +449,7 @@ class UI:
                                    for n in (7, 30, 90, 365)]]}
         self.rich(self.stats_html(days), kb, plain=filament.stats_text(days), edit=edit)
 
-    # ---------- входящие ----------
     def on_text(self, t):
-        """Возвращает True, если текст обработан здесь; иначе monitor отдаёт его старым командам / Codex."""
         t = MENU.get(t.strip(), t.strip()); low = t.lower().split('@')[0]
         if t.startswith('/') and t != '/skip': self.wiz = None
         if self.wiz and (not t.startswith('/') or t == '/skip') and self.wiz_text(t): return True
@@ -487,7 +469,6 @@ class UI:
         return False
 
     def on_callback(self, cq):
-        """True — обработано здесь (кнопка «resume» остаётся в monitor)."""
         data = cq.get('data') or ''; msg = cq.get('message', {}); mid = msg.get('message_id')
         if data == 'resume': return False
         if data == 'card':

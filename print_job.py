@@ -1,12 +1,3 @@
-"""Запуск печати на A1 по локальной сети (LAN + Developer Mode).
-
-  python3 print_job.py info  <файл_print.3mf>            — столы, время, пластик, состояние принтера
-  python3 print_job.py send  <файл_print.3mf> --plate N  — загрузить и показать, что будет запущено (без старта)
-  python3 print_job.py send  <файл_print.3mf> --plate N --yes — загрузить и ЗАПУСТИТЬ
-
-3mf должен быть нарезан (bambu_profile.py / Bambu Studio): внутри Metadata/plate_N.gcode.
-Имя задачи = <имя 3mf>_<имя стола>, по нему сторож находит превью модели.
-"""
 import argparse, ftplib, hashlib, json, os, re, socket, ssl, sys, time, zipfile
 import xml.etree.ElementTree as ET
 import paho.mqtt.client as mqtt
@@ -54,7 +45,7 @@ def mqtt_client(ip, sn, code, state):
     return c
 
 
-class FTPS(ftplib.FTP_TLS):  # у Bambu неявный TLS на 990
+class FTPS(ftplib.FTP_TLS):
     def connect(self, host, port, timeout=30):
         self.host, self.port = host, port
         s = socket.create_connection((host, port), timeout)
@@ -66,7 +57,6 @@ class FTPS(ftplib.FTP_TLS):  # у Bambu неявный TLS на 990
         return self.context.wrap_socket(conn, server_hostname=self.host, session=self.sock.session), size
 
     def storbinary(self, cmd, fp, blocksize=65536, callback=None, rest=None):
-        # как в ftplib, но без conn.unwrap(): сервер Bambu не отвечает на TLS close_notify и всё виснет
         self.voidcmd('TYPE I')
         conn = self.transfercmd(cmd, rest)
         try:
@@ -77,7 +67,6 @@ class FTPS(ftplib.FTP_TLS):  # у Bambu неявный TLS на 990
         return self.voidresp()
 
     def retr_noclose(self, cmd, callback, blocksize=65536):
-        # то же для скачивания: без conn.unwrap()
         self.voidcmd('TYPE I')
         conn = self.transfercmd(cmd)
         try:
@@ -116,7 +105,7 @@ def main():
     ap.add_argument('--plate', type=int); ap.add_argument('--yes', action='store_true')
     ap.add_argument('--no-level', action='store_true', help='без автокалибровки стола')
     a = ap.parse_args()
-    if a.cmd == 'status':  # статус + свежий кадр стола
+    if a.cmd == 'status':
         from monitor import grab_frame
         sn, code = creds(); ip = find_ip(); st = {}
         c = mqtt_client(ip, sn, code, st); time.sleep(2); c.loop_stop()
@@ -154,8 +143,6 @@ def main():
         print(f"ВНИМАНИЕ: в файле {p['filament']}, а на катушке {spool['tray_type']}")
     remote = os.path.basename(path).replace(' ', '_')
     if len(pl) > 1:
-        # A1 печатает не тот стол из многостольного 3mf (27.11: просили plate_1, напечатал plate_13 —
-        # он раньше в zip и начинается так же). Поэтому отправляем копию только с нужным gcode.
         path = one_plate(path, p['plate'])
     size = upload(ip, code, path, remote)
     print(f'Загружено на принтер: {remote} ({size} байт)')

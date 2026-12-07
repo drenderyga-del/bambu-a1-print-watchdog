@@ -1,5 +1,3 @@
-"""Настройка Telegram: python3 tg_setup.py  (токен берётся из telegram.json или спрашивается).
-Перед запуском напиши боту в Telegram любое сообщение — отсюда берётся chat_id."""
 import json, os, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))

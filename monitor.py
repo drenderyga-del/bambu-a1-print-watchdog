@@ -1,11 +1,3 @@
-"""Сторож печати Bambu A1: только наблюдение и уведомления, никаких команд принтеру.
-
-- MQTT: одно постоянное подключение, pushall один раз при подключении.
-- Уведомление на Mac при ошибке / HMS / смене состояния (PAUSE, FAILED, FINISH).
-- Каждые FRAME_EVERY секунд кадр с камеры -> frames/latest.jpg (обрезан до стола) + копия с меткой времени.
-- status.json — текущее состояние для проверки кадров Claude.
-Код доступа читается из BambuStudio.conf при запуске, в файлы не пишется.
-"""
 import json, os, re, socket, ssl, struct, subprocess, sys, threading, time
 from datetime import datetime
 import paho.mqtt.client as mqtt
@@ -25,8 +17,7 @@ def log(*a):
 
 
 def creds():
-    """(серийный номер, код доступа): из printer.json {"serial", "access_code"}, недостающее — из Bambu Studio."""
-    p = os.path.join(HERE, 'printer.json')  # секрет, не публиковать
+    p = os.path.join(HERE, 'printer.json')
     pj = json.load(open(p)) if os.path.exists(p) else {}
     sn, code = pj.get('serial'), pj.get('access_code')
     if not (sn and code):
@@ -57,7 +48,7 @@ def find_ip():
     raise SystemExit('принтер не найден в сети')
 
 
-TG_FILE = os.path.join(HERE, 'telegram.json')  # {"token": "...", "chat_id": 123} — секрет, не публиковать
+TG_FILE = os.path.join(HERE, 'telegram.json')
 
 
 RESUME_KB = {'inline_keyboard': [[{'text': '▶️ Продолжить', 'callback_data': 'resume', 'style': 'success'},
@@ -73,7 +64,6 @@ def tg_api(method, data, timeout=20):
 
 
 def telegram(text, photo=None, buttons=None):
-    """Шлёт сообщение (и кадр) в Telegram, если настроен telegram.json. Ошибки только в лог."""
     import urllib.request, uuid
     try:
         tg = json.load(open(TG_FILE))
@@ -82,6 +72,8 @@ def telegram(text, photo=None, buttons=None):
     if not tg.get('chat_id'): return
     base = f'https://api.telegram.org/bot{tg["token"]}/'
     try:
+        if photo and os.path.exists(photo) and time.time() - os.path.getmtime(photo) > 180:
+            text += f'\n(кадр от {datetime.fromtimestamp(os.path.getmtime(photo)):%d.%m %H:%M}, свежий снять не удалось)'
         if photo and os.path.exists(photo):
             b = uuid.uuid4().hex
             body = (f'--{b}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{tg["chat_id"]}\r\n'
@@ -108,8 +100,6 @@ def notify(title, text, photo=None, buttons=None):
 
 
 def restart():
-    """Нужен именно новый процесс: у старого (и после execv, PID тот же) сеть до принтера остаётся сломанной.
-    Под run.sh просто выходим — он запустит заново. Иначе запускаем run.sh и выходим."""
     if not os.environ.get('MONITOR_SUPERVISED'):
         subprocess.Popen(['/bin/bash', os.path.join(HERE, 'run.sh')], start_new_session=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -142,7 +132,6 @@ def grab_frame(ip, code):
 
 def save_frame(img):
     raw = os.path.join(FRAMES, 'raw.jpg'); open(raw, 'wb').write(img)
-    # кадр целиком: стол ездит по Y, деталь бывает и вверху, и внизу кадра
     latest = os.path.join(FRAMES, 'latest.jpg')
     subprocess.run(['sips', '--resampleWidth', '1024', raw, '--out', latest], capture_output=True)
     stamp = os.path.join(FRAMES, datetime.now().strftime('%Y%m%d_%H%M%S') + '.jpg')
@@ -153,12 +142,11 @@ def save_frame(img):
 
 
 AI_EVERY = CFG.get('ai_every_s', 180)
-PROJECTS = os.path.dirname(HERE)  # папка с проектами (<проект>/<имя>.3mf)
+PROJECTS = os.path.dirname(HERE)
 REF = os.path.join(FRAMES, 'reference.png')
 
 
 def find_reference(subtask):
-    """subtask_name = <имя 3mf>_<имя стола>. Достаёт превью стола из 3mf проекта -> (путь, описание) или (None, '')."""
     import glob, re, zipfile
     best = None
     for f in glob.glob(os.path.join(PROJECTS, '*', '*.3mf')):
@@ -187,7 +175,7 @@ def find_reference(subtask):
         log('превью не найдено:', e); return None, ''
 
 
-CONFIRMED = os.path.join(HERE, 'confirmed.json')  # кадр, который человек проверил и нажал «продолжить»
+CONFIRMED = os.path.join(HERE, 'confirmed.json')
 
 
 def codex_error(r):
@@ -196,7 +184,6 @@ def codex_error(r):
 
 
 def ai_check(path, st, ref, ref_desc, ok_frame=None):
-    """Отправляет кадр (и превью модели) в Codex, возвращает (verdict, reason)."""
     out = os.path.join(HERE, '.verdict.json')
     if os.path.exists(out): os.remove(out)
     prompt = open(os.path.join(HERE, 'prompt.txt')).read()
@@ -245,10 +232,10 @@ class Watch:
         self.ip = find_ip()
         self.state = {}; self.prev_state = None; self.prev_err = 0; self.prev_hms = '[]'
         self.lock = threading.Lock()
-        self.own_pause = None      # (кадр, слой, причина) — пауза, поставленная сторожем
+        self.own_pause = None
         self.last_ai = 0
-        self.job = None            # текущая печать: {'task', 'pct', 'done'} — для учёта филамента
-        try:                       # переживает перезапуск: иначе конец печати во время перезапуска не учтётся
+        self.job = None
+        try:
             self.job = json.load(open(JOB_FILE))
         except (OSError, ValueError):
             pass
@@ -283,12 +270,13 @@ class Watch:
                     log('продолжено человеком — кадр', f, 'считаю нормой')
                 if gs in ('FAILED', 'FINISH', 'IDLE'): self.own_pause = None
                 if gs in ('PREPARE', 'RUNNING') and name and (not self.job or self.job['task'] != name or self.job['done']):
-                    self.job = job = {'task': name, 'pct': 0, 'done': False, 'grams': None}
+                    self.job = job = {'task': name, 'pct': 0, 'done': False, 'grams': None,
+                                      'start': datetime.now().isoformat(timespec='seconds')}
                     def fetch(job=job):
                         job['grams'] = filament.job_grams(job['task']); log('вес печати:', job['grams'], 'г')
                         self.save_job()
                     threading.Thread(target=fetch, daemon=True).start()
-                    if self.ui and self.prev_state is not None:   # новая печать — новая живая карточка
+                    if self.ui and self.prev_state is not None:
                         threading.Thread(target=lambda: (time.sleep(20), self.ui.send_card()), daemon=True).start()
                 if (gs in ('FINISH', 'FAILED', 'IDLE') and self.job and not self.job['done']
                         and (self.prev_state is not None or self.job['task'] == name)):
@@ -299,8 +287,8 @@ class Watch:
                     log('филамент:', txt)
                     threading.Thread(target=telegram, args=(f'🧵 {self.job["task"]}: {txt}',), daemon=True).start()
                 if self.prev_state is not None and gs in ('PAUSE', 'FAILED', 'FINISH') and not mine:
-                    notify(f'Принтер: {gs}', f'{name} — {st.get("mc_percent")}%', os.path.join(FRAMES, 'latest.jpg'),
-                           RESUME_KB if gs == 'PAUSE' else None)
+                    self.notify_fresh(f'Принтер: {gs}', f'{name} — {st.get("mc_percent")}%',
+                                      RESUME_KB if gs == 'PAUSE' else None)
                 log('состояние', self.prev_state, '->', gs)
                 self.prev_state = gs
             if self.job and not self.job['done'] and gs in ('RUNNING', 'PAUSE'):
@@ -308,7 +296,7 @@ class Watch:
                 if p != self.job['pct']: self.job['pct'] = p; self.save_job()
             err = st.get('print_error', 0)
             if err and err != self.prev_err:
-                notify('Принтер: ошибка', f'код {err:08X} — {name}', os.path.join(FRAMES, 'latest.jpg'))
+                self.notify_fresh('Принтер: ошибка', f'код {err:08X} — {name}')
             self.prev_err = err
             hms = json.dumps(st.get('hms', []))
             if hms != '[]' and hms != self.prev_hms:
@@ -317,7 +305,6 @@ class Watch:
             json.dump(st, open(os.path.join(HERE, 'status.json'), 'w'), ensure_ascii=False, indent=1)
 
     def pause(self, verdict, reason):
-        """Ставит печать на паузу (только при fail/suspect от Codex) и проверяет, что встала."""
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         subprocess.run(['cp', os.path.join(FRAMES, 'latest.jpg'), os.path.join(FRAMES, f'PAUSE_{stamp}.jpg')])
         auto = CFG.get('auto_pause', True)
@@ -339,6 +326,15 @@ class Watch:
         notify(title, f'{reason} ({self.state.get("mc_percent")}%)', os.path.join(FRAMES, f'PAUSE_{stamp}.jpg'),
                RESUME_KB if ok else None)
 
+    def notify_fresh(self, title, text, buttons=None):
+        def go():
+            try:
+                save_frame(grab_frame(self.ip, self.code))
+            except Exception as e:
+                log('свежий кадр для уведомления не получен:', e)
+            notify(title, text, os.path.join(FRAMES, 'latest.jpg'), buttons)
+        threading.Thread(target=go, daemon=True).start()
+
     def save_job(self):
         try:
             json.dump(self.job, open(JOB_FILE, 'w'), ensure_ascii=False)
@@ -346,7 +342,6 @@ class Watch:
             pass
 
     def can_restart(self):
-        """Автоперезапуск не чаще раза в 10 минут (метка — файл .last_restart)."""
         f = os.path.join(HERE, '.last_restart')
         if os.path.exists(f) and time.time() - os.path.getmtime(f) < 600: return False
         open(f, 'w').close(); return True
@@ -436,7 +431,6 @@ class Watch:
         return telegram(self.ask_codex(t))
 
     def tg_loop(self):
-        """Бот: кнопка «Продолжить», команды и вопросы. Принимает только свой чат."""
         try:
             chat = str(json.load(open(TG_FILE))['chat_id'])
             if self.ui: self.ui.setup()
@@ -503,7 +497,6 @@ class Watch:
                 log('Telegram бот:', e); time.sleep(10)
 
     def card_loop(self):
-        """Раз в минуту правит живую карточку печати."""
         while True:
             time.sleep(60)
             try:
@@ -525,8 +518,6 @@ class Watch:
             os.remove(restarted_flag); log('перезапущен после потери связи')
         fails = 0; ai_fails = 0; ref_for = None; ref = None; ref_desc = ''
         while True:
-            # связь: сокеты процесса иногда начинают получать «No route to host», хотя принтер в сети.
-            # Тогда помогает только новый процесс.
             if c.is_connected():
                 lost_since = None
             else:
@@ -536,7 +527,6 @@ class Watch:
                     notify('Сторож печати', 'потерял связь с принтером (он в сети) — перезапускаюсь')
                     open(restarted_flag, 'w').close()
                     restart()
-            # принтер во время печати шлёт статус каждые 1-2 с; если давно молчит — подключение зависло
             upd = self.state.get('updated')
             if (self.state.get('gcode_state') in ('RUNNING', 'PREPARE') and upd
                     and (datetime.now() - datetime.fromisoformat(upd)).total_seconds() > 300 and self.can_restart()):
@@ -554,8 +544,6 @@ class Watch:
                     save_frame(grab_frame(self.ip, self.code)); fails = 0
                 except Exception as e:
                     fails += 1; log('кадр не получен:', e)
-                    # «No route to host» у процесса при живом принтере: ping изнутри процесса тоже может не пройти,
-                    # поэтому не требуем его, но перезапускаемся не чаще раза в 10 минут
                     if fails >= 3 and getattr(e, 'errno', None) == 65 and self.can_restart():
                         log('камера: No route to host, а принтер пингуется — перезапуск')
                         notify('Сторож печати', 'потерял связь с камерой (принтер в сети) — перезапускаюсь')

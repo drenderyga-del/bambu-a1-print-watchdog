@@ -1,11 +1,3 @@
-"""Учёт катушек и расхода филамента.
-
-spools.json — катушки: id, тип, цвет, название, сколько осталось (г). active — какая стоит на принтере.
-usage.jsonl — по строке на каждую печать: сколько грамм ушло и с какой катушки.
-
-Граммы берутся из нарезанного 3mf (Metadata/slice_info.config, weight стола).
-Если печать прервана — пропорционально прогрессу (приблизительно).
-"""
 import glob, json, os, re, zipfile
 from datetime import datetime, timedelta
 
@@ -13,12 +5,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECTS = os.path.dirname(HERE)
 SPOOLS = os.path.join(HERE, 'spools.json')
 USAGE = os.path.join(HERE, 'usage.jsonl')
-LOW_G = 100  # предупреждать, если осталось меньше
-SPLIT = os.path.join(HERE, '.job_split.json')  # смена катушки посреди печати: {'task', 'seg': [[id, с какого %, время]]}
+LOW_G = 100
+SPLIT = os.path.join(HERE, '.job_split.json')
 
 
 def find_3mf(subtask):
-    """subtask_name = <имя 3mf>_<имя стола> -> (путь, имя, имя стола, номер стола) или None."""
     best = None
     for f in glob.glob(os.path.join(PROJECTS, '*', '*.3mf')):
         stem = os.path.basename(f)[:-4]
@@ -37,7 +28,6 @@ def find_3mf(subtask):
 
 
 def plate_grams(subtask):
-    """Сколько грамм по слайсеру на этот стол, или None."""
     r = find_3mf(subtask)
     if not r: return None
     import xml.etree.ElementTree as ET
@@ -71,7 +61,6 @@ def get(d, sid):
 
 
 def active(d, tray=None):
-    """Катушка на принтере: явно выбранная; если не выбрана — единственная того же цвета, что задан на принтере."""
     s = get(d, d.get('active'))
     if s: return s
     if tray:
@@ -90,7 +79,6 @@ def add(type_, color, remaining, name=''):
 
 
 def switch(d, new_id, task=None, pct=None):
-    """Ставит катушку активной. Если идёт печать (task, pct) — запоминает, с какого процента она пошла."""
     old = d.get('active'); d['active'] = new_id
     if not task or pct is None or old == new_id: return
     try:
@@ -104,7 +92,6 @@ def switch(d, new_id, task=None, pct=None):
 
 
 def segments(task, end_pct):
-    """[(id катушки, доля печати в %)] для этой печати; без смены катушки — None."""
     try:
         sp = json.load(open(SPLIT))
     except (OSError, ValueError):
@@ -118,7 +105,6 @@ def segments(task, end_pct):
 
 
 def used_now(task, grams, pct, sid):
-    """Сколько граммов текущей печати уже ушло с катушки sid (для живого остатка)."""
     if not grams: return 0
     seg = segments(task, pct)
     if seg is None: return grams * pct / 100
@@ -151,7 +137,6 @@ def record(task, grams, percent, finished, tray=None):
 
 
 def record_one(task, grams, percent, finished, tray=None):
-    """Списывает граммы с активной катушки, пишет строку в usage.jsonl. Возвращает текст для уведомления."""
     d = load(); s = active(d, tray)
     used = None if grams is None else round(grams if finished else grams * (percent or 0) / 100, 1)
     row = {'ts': datetime.now().isoformat(timespec='seconds'), 'task': task, 'finished': finished,
@@ -218,7 +203,6 @@ def stats_text(days=30):
 
 
 def ftp_grams(subtask):
-    """Если 3mf нет в папках проектов — ищет его на SD-карте принтера (/ и /cache) и берёт вес оттуда."""
     import ssl, tempfile, xml.etree.ElementTree as ET
     from print_job import FTPS
     from monitor import creds, CFG
