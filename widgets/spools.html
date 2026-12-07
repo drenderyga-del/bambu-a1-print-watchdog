@@ -1,0 +1,76 @@
+<style>
+*{box-sizing:border-box;margin:0}
+body{font:15px/1.35 system-ui;color:var(--tg-theme-text-color);padding:10px 12px 18px}
+h3{font-size:16px;margin-bottom:6px}
+.it{display:flex;gap:10px;align-items:center;padding:7px 8px;border-radius:10px}
+.it.on{background:var(--tg-theme-secondary-bg-color)}
+.sw{flex:none;width:30px;height:30px;border-radius:15px;box-shadow:inset 0 0 0 1px rgba(127,127,127,.35)}
+.nm{flex:1;min-width:0}
+.nm div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nm small{color:var(--tg-theme-hint-color);font-size:12px}
+.bar{height:5px;border-radius:3px;background:var(--tg-theme-secondary-bg-color);margin-top:3px}
+.bar i{display:block;height:5px;border-radius:3px}
+.gr{font-weight:600;font-size:14px;white-space:nowrap}
+.row{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+button{flex:1;border:0;border-radius:10px;padding:8px 6px;font:600 14px system-ui;background:var(--tg-theme-secondary-bg-color);color:var(--tg-theme-link-color)}
+button.p{background:var(--tg-theme-button-color);color:var(--tg-theme-button-text-color)}
+button.r{background:var(--tg-theme-destructive-text-color);color:#fff}
+button.sel{box-shadow:inset 0 0 0 2px var(--tg-theme-button-color)}
+button:active{opacity:.6}
+.big{text-align:center;font-size:26px;font-weight:700;margin-top:6px}
+.pal{display:grid;grid-template-columns:repeat(8,1fr);gap:6px;margin-top:6px}
+.pal b{aspect-ratio:1;border-radius:50%;box-shadow:inset 0 0 0 1px rgba(127,127,127,.4)}
+.pal b.sel{box-shadow:0 0 0 3px var(--tg-theme-button-color)}
+.lb{margin-top:8px;font-size:13px;color:var(--tg-theme-hint-color)}
+.msg{font-size:12px;color:var(--tg-theme-hint-color);margin-top:6px;min-height:15px}
+</style>
+<div id="app"></div>
+<script>
+const W=window.TelegramWidget;
+const PAL=['000000','FFFFFF','8E9089','C12E1F','FF6A13','F4EE2A','00AE42','2E8B57','6FCAEF','0A2989','5E43B7','F55A74','9D432C','F7E6DE','D5B6A4','C0C0C0'];
+const TY=['PLA Basic','PLA Matte','PLA Silk','PETG'];
+let v={m:'list'},msg='';
+function e(s){return String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+function D(){try{return JSON.parse(W.chatData)||{s:[]}}catch(x){return{s:[]}}}
+function sw(h,c){return '<b class="'+(c||'sw')+'" style="background:#'+h+'"></b>'}
+function render(){
+ const d=D(),L=d.s||[];let h='';
+ if(v.m=='list'){
+  h='<h3>🧵 Катушки</h3>';
+  L.forEach(s=>{const on=s[0]==d.a,pc=Math.max(0,Math.min(100,s[3]/10));
+   h+='<div class="it'+(on?' on':'')+'" data-o="'+s[0]+'">'+sw(s[2],'sw')+'<div class="nm"><div>'+(on?'▶ ':'')+e(s[1])+'</div><small>'+e(s[4])+'</small><div class="bar"><i style="width:'+pc+'%;background:#'+s[2]+'"></i></div></div><div class="gr">'+(s[3]<100?'⚠️ ':'')+Math.round(s[3])+' г</div></div>'});
+  if(!L.length)h+='<div class="lb">Пока пусто</div>';
+  h+='<div class="row"><button class="p" data-v="add">➕ Новая катушка</button></div>';
+ }else if(v.m=='one'){
+  const s=L.find(x=>x[0]==v.id);if(!s){v={m:'list'};return render()}
+  h='<div class="it on">'+sw(s[2])+'<div class="nm"><div>'+e(s[1])+'</div><small>'+e(s[4])+' · #'+s[2]+'</small></div><div class="gr">'+Math.round(s[3])+' г</div></div>';
+  if(v.del)h+='<div class="lb">Убрать катушку из списка?</div><div class="row"><button class="r" data-q="del:'+s[0]+'">Да, убрать</button><button data-x="nodel">Нет</button></div>';
+  else h+='<div class="row">'+(s[0]==d.a?'':'<button class="p" data-q="use:'+s[0]+'">▶️ На принтер</button>')+'<button data-x="w">⚖️ Взвесила</button><button data-x="del">🗑</button></div>';
+  h+='<div class="row"><button data-v="list">← Все катушки</button></div>';
+ }else if(v.m=='w'){
+  h='<h3>⚖️ Сколько осталось?</h3><div class="big">'+v.g+' г</div><div class="row">'+[-100,-10,10,100].map(x=>'<button data-d="'+x+'">'+(x>0?'+':'')+x+'</button>').join('')+'</div><div class="row"><button class="p" data-q="w:'+v.id+':'+v.g+'">Сохранить</button><button data-x="back">Отмена</button></div><div class="lb">Вес пластика без пустой катушки</div>';
+ }else{
+  h='<h3>➕ Новая катушка</h3><div class="lb">Пластик</div><div class="row">'+TY.map(t=>'<button data-t="'+t+'"'+(v.t==t?' class="sel"':'')+'>'+t+'</button>').join('')+'</div>';
+  h+='<div class="lb">Цвет</div><div class="pal">'+PAL.map(c=>'<b data-c="'+c+'" style="background:#'+c+'"'+(v.c==c?' class="sel"':'')+'></b>').join('')+'</div>';
+  h+='<div class="lb">Граммов на катушке</div><div class="big">'+v.g+' г</div><div class="row">'+[-100,-10,10,100].map(x=>'<button data-d="'+x+'">'+(x>0?'+':'')+x+'</button>').join('')+'</div>';
+  h+='<div class="row"><button class="p" data-q="add:'+(v.t||'')+'|'+(v.c||'')+'|'+v.g+'"'+(v.t&&v.c?'':' disabled')+'>Добавить</button><button data-v="list">Отмена</button></div>';
+ }
+ document.getElementById('app').innerHTML=h+'<div class="msg">'+e(msg)+'</div>';
+}
+document.addEventListener('click',ev=>{
+ const t=ev.target.closest('[data-o],[data-v],[data-x],[data-d],[data-t],[data-c],[data-q]');if(!t)return;
+ const k=t.dataset;msg='';W.HapticFeedback.selectionChanged();
+ if(k.o)v={m:'one',id:+k.o};
+ else if(k.v)v=k.v=='add'?{m:'add',g:1000}:{m:'list'};
+ else if(k.x=='del')v.del=1;else if(k.x=='nodel')v.del=0;
+ else if(k.x=='w'){const s=D().s.find(x=>x[0]==v.id);v={m:'w',id:v.id,g:Math.round(s?s[3]:500)}}
+ else if(k.x=='back')v={m:'one',id:v.id};
+ else if(k.d)v.g=Math.max(0,v.g+ +k.d);
+ else if(k.t)v.t=k.t;else if(k.c)v.c=k.c;
+ else if(k.q){msg='…';render();
+  W.request(k.q).then(a=>{W.HapticFeedback.notificationOccurred('success');msg=a.result||'';v=k.q.startsWith('del')||k.q.startsWith('add')?{m:'list'}:{m:'one',id:v.id};render()},
+   x=>{W.HapticFeedback.notificationOccurred('error');msg='не вышло: '+(x.code||x);render()});return}
+ render();
+});
+if(W){W.onEvent('chatDataChanged',render);W.onEvent('themeChanged',render);render();W.ready&&W.ready()}
+</script>

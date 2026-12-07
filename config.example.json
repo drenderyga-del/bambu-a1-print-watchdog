@@ -1,0 +1,8 @@
+{
+ "ip": "",
+ "frame_every_s": 90,
+ "keep_frames": 200,
+ "ai_every_s": 180,
+ "ai_model": "gpt-6-luna",
+ "auto_pause": true
+}

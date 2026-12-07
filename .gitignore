@@ -1,0 +1,20 @@
+# секреты и личные данные — никогда не коммитить
+telegram.json
+printer.json
+config.json
+# рабочие файлы сторожа
+frames/
+spools.json
+usage.jsonl
+status.json
+confirmed.json
+verdicts.log
+monitor.log
+.answer.txt
+.verdict.json
+.card.json
+.job.json
+.job_split.json
+.last_restart
+.restarted
+__pycache__/

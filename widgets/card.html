@@ -1,0 +1,53 @@
+<style>
+*{box-sizing:border-box;margin:0}
+body{font:var(--tg-text-font-size,15px)/1.35 system-ui;color:var(--tg-theme-text-color);padding:10px 12px 18px}
+.top{display:flex;gap:12px;align-items:center}
+.ring{flex:none;position:relative;width:84px;height:84px}
+.ring b{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:20px}
+h3{font-size:16px;word-break:break-word}
+.st{font-size:13px;color:var(--tg-theme-hint-color)}
+.g{display:grid;grid-template-columns:auto 1fr;gap:3px 10px;margin-top:10px;font-size:14px}
+.g i{font-style:normal;color:var(--tg-theme-hint-color)}
+.dot{display:inline-block;width:11px;height:11px;border-radius:6px;margin-right:5px;vertical-align:-1px;box-shadow:0 0 0 1px rgba(127,127,127,.4)}
+.ai{margin-top:8px;font-size:13px;padding:6px 8px;border-radius:8px;background:var(--tg-theme-secondary-bg-color)}
+.btns{display:flex;gap:6px;margin-top:10px}
+button{flex:1;border:0;border-radius:10px;padding:9px 4px;font:600 14px system-ui;background:var(--tg-theme-button-color);color:var(--tg-theme-button-text-color)}
+button.s{background:var(--tg-theme-secondary-bg-color);color:var(--tg-theme-link-color)}
+button.r{background:var(--tg-theme-destructive-text-color);color:#fff}
+button.k{background:#2fae5a;color:#fff}
+button:active{opacity:.6}
+.msg{font-size:12px;color:var(--tg-theme-hint-color);margin-top:6px;min-height:15px}
+</style>
+<div id="app"></div>
+<script>
+const W=window.TelegramWidget;let ask=null;
+const NM={RUNNING:'печатает',PAUSE:'на паузе',PREPARE:'готовится',FINISH:'готово ✨',FAILED:'остановлена',IDLE:'свободен'};
+const AI={ok:'✅',suspect:'⚠️',fail:'❌'};
+function e(s){return String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+function D(){try{return JSON.parse(W.chatData)||{}}catch(x){return{}}}
+function render(m){
+ const d=D(),p=d.p||0,s=d.s||'?',on=s=='RUNNING'||s=='PAUSE'||s=='PREPARE';
+ const C=2*Math.PI*36,col=s=='PAUSE'?'#f0a020':s=='FINISH'?'#2fae5a':'var(--tg-theme-button-color)';
+ let h='<div class="top"><div class="ring"><svg width="84" height="84" viewBox="0 0 84 84"><circle cx="42" cy="42" r="36" fill="none" stroke="var(--tg-theme-secondary-bg-color)" stroke-width="8"/><circle cx="42" cy="42" r="36" fill="none" stroke="'+col+'" stroke-width="8" stroke-linecap="round" stroke-dasharray="'+(C*(on||s=='FINISH'?(s=='FINISH'?100:p):0)/100)+' '+C+'" transform="rotate(-90 42 42)"/></svg><b>'+(on?p+'%':s=='FINISH'?'✓':'🖨')+'</b></div><div><h3>'+e(d.n||'Принтер')+'</h3><div class="st">'+e(NM[s]||s)+(on&&d.e?' · до ~'+e(d.e):'')+'</div></div></div>';
+ const rows=[];
+ if(on){rows.push(['Слой',d.l],['Осталось',d.r],['Сопло / стол',d.t]);if(d.g)rows.push(['Пластик',d.g])}
+ if(d.sp)rows.push(['Катушка','<span class="dot" style="background:#'+e(d.sp[1])+'"></span>'+e(d.sp[0])+' · ~'+e(d.sp[2])+' г']);
+ h+='<div class="g">'+rows.map(r=>'<i>'+r[0]+'</i><span>'+(r[0]=='Катушка'?r[1]:e(r[1]))+'</span>').join('')+'</div>';
+ if(d.c)h+='<div class="ai">'+(AI[d.c[0]]||'❔')+' Codex '+e(d.c[1])+': '+e(d.c[2])+'</div>';
+ let b='<button class="s" data-q="photo">📷 Фото</button>';
+ if(ask)b='<button class="r" data-q="'+ask+'">Да, '+(ask=='pause'?'пауза':'стоп')+'</button><button class="s" data-q="no">Нет</button>';
+ else if(s=='RUNNING')b+='<button class="r" data-a="pause">⏸ Пауза</button>';
+ else if(s=='PAUSE')b+='<button class="k" data-q="resume">▶️ Дальше</button><button class="r" data-a="stop">⏹ Стоп</button>';
+ h+='<div class="btns">'+b+'</div><div class="msg">'+e(m||(d.u?'обновлено '+d.u:''))+'</div>';
+ document.getElementById('app').innerHTML=h;
+}
+document.addEventListener('click',ev=>{
+ const t=ev.target.closest('button');if(!t)return;
+ if(t.dataset.a){ask=t.dataset.a;W.HapticFeedback.impactOccurred('medium');return render()}
+ const q=t.dataset.q;ask=null;if(q=='no')return render();
+ render('…');
+ W.request(q).then(a=>{W.HapticFeedback.notificationOccurred('success');render(a.result)},
+  x=>{W.HapticFeedback.notificationOccurred('error');render('не вышло: '+(x.code||x))});
+});
+if(W){W.onEvent('chatDataChanged',()=>render());W.onEvent('themeChanged',()=>render());render();W.ready&&W.ready()}
+</script>
