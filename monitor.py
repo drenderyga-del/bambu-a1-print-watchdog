@@ -25,11 +25,14 @@ def log(*a):
 
 
 def creds():
-    t = open(CONF).read(); t = t[:t.rfind('}') + 1]
-    sn, code = next(iter(json.loads(t)['access_code'].items()))
-    p = os.path.join(HERE, 'printer.json')  # код из LAN-режима (секрет), важнее кода из Bambu Studio
-    if os.path.exists(p):
-        code = json.load(open(p)).get('access_code') or code
+    """(серийный номер, код доступа): из printer.json {"serial", "access_code"}, недостающее — из Bambu Studio."""
+    p = os.path.join(HERE, 'printer.json')  # секрет, не публиковать
+    pj = json.load(open(p)) if os.path.exists(p) else {}
+    sn, code = pj.get('serial'), pj.get('access_code')
+    if not (sn and code):
+        t = open(CONF).read(); t = t[:t.rfind('}') + 1]
+        sn2, code2 = next(iter(json.loads(t)['access_code'].items()))
+        sn, code = sn or sn2, code or code2
     return sn, code
 
 

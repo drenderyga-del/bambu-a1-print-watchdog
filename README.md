@@ -2,80 +2,223 @@
 
 **English** | [Русский](README.ru.md)
 
-Watches a print on a Bambu Lab A1 over the local network: grabs frames from the printer camera, sends them
-to an AI (Codex CLI) for a check, and pauses the print by itself on an obvious failure (spaghetti, a
-detached part, a blob on the nozzle). Everything is controlled through a Telegram bot.
+A small program that runs on your Mac and keeps an eye on a Bambu Lab A1 print: it watches the printer
+camera, shows a frame to an AI every few minutes and, on an obvious failure (spaghetti, a detached part,
+a blob of plastic on the nozzle), pauses the print by itself and messages you on Telegram.
+The Telegram chat also holds a pinned card with the live print status and keeps track of your spools.
 
 > The bot's interface and messages are in Russian.
 
-## Features
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Step-by-step setup](#step-by-step-setup)
+- [Everyday use](#everyday-use)
+- [Start, stop, check](#start-stop-check)
+- [Settings](#settings)
+- [Troubleshooting](#troubleshooting)
+- [Files](#files)
 
-- **Pinned status card** at the top of the bot chat. Updates every minute: progress, time left and ETA,
-  layer, temperatures, the last AI check, the current spool. Buttons: Photo, Pause (with confirmation), Spools.
-- **Auto-pause** on a suspected failure, with "▶️ Resume" / "⏹ Stop" buttons in the alert.
-  The frame on which a human pressed Resume is treated as normal for the rest of that print.
-- **Filament tracking**: a list of spools, what is left on each, usage per print (the weight comes from the
-  sliced 3mf or from the printer's SD card). If you swap spools mid-print, the usage is split between them.
-  Spools are added step by step with buttons: type, colour, weight, name.
-- **Usage report** for 7/30/90/365 days as a table.
-- **Free-text questions** are answered by Codex from the status, spools and usage.
-- **Restarts itself** when the printer stops answering or the camera returns "No route to host"
-  (on macOS a long-running process sometimes loses its route to LAN devices; only a new process helps).
-- Notifications on the Mac (osascript) and in Telegram: errors, HMS codes, pause, failure, print finished.
-- Telegram HTML widgets (Bot API 10.4) for the card and the spools are in `widgets/`. As of November 2026
-  Telegram refuses widgets from regular bots (`INPUT_MEDIA_WIDGET_NOT_ALLOWED`), so the bot shows the same
-  content as rich messages with tables and coloured buttons, and switches to widgets on its own once they
-  are allowed.
+## How it works
+
+```
+ Bambu A1 ──(LAN: MQTT status, camera)──▶ monitor.py on the Mac ──▶ Telegram bot (card, alerts, buttons)
+                                              │
+                                              ├─ every 3 min: frame + model preview ──▶ Codex CLI ──▶ ok / suspect / fail
+                                              │                                         on suspect/fail ──▶ pause
+                                              └─ print finished ──▶ subtract grams from the spool
+```
+
+1. **Printer link.** The computer and the printer are on the same network. The watchdog talks to the printer
+   directly (no Bambu cloud): it gets the status (progress, layer, temperatures, errors) and grabs camera frames.
+   This needs the printer in **LAN Only** mode with **Developer Mode** on.
+2. **Frame checks.** Every 3 minutes the watchdog sends the latest frame to [Codex CLI](https://github.com/openai/codex)
+   together with a preview of the model from the 3mf file. The AI answers `ok`, `suspect`, `fail` or `unclear`
+   (can't see). On `suspect` or `fail` the watchdog pauses the print and sends the frame with
+   "▶️ Resume" and "⏹ Stop" buttons. If you press Resume, that frame is treated as normal from then on.
+3. **Telegram.** A status card is pinned at the top of the chat and updates every minute. Alerts arrive there
+   too: pause, error, print finished, "frames are not being checked" (for example, the Codex limit ran out).
+4. **Spools.** You keep a list of spools in the bot. When a print finishes, the watchdog reads the print weight
+   from the sliced 3mf and subtracts it from the spool that is on the printer.
+5. **Self-recovery.** On macOS a long-running process sometimes loses its route to devices on the local network
+   while the printer itself is fine. The watchdog notices (the printer has been silent too long, or the camera
+   returns "No route to host"), exits, and `run.sh` starts it again 30 seconds later. If a print finished in the
+   meantime, its usage is still recorded.
+
+The watchdog **does not start** prints and leaves them alone unless something is wrong: the only thing it does
+on its own is pause on a failure. Resume or stop with the Telegram buttons.
 
 ## Requirements
 
-- Bambu Lab A1 in **LAN Only + Developer Mode** (otherwise the printer rejects the pause command).
-- macOS (notifications via osascript, frame resizing via `sips`; the rest is plain Python).
-- Python 3.10+ and `pip install paho-mqtt`.
-- [Codex CLI](https://github.com/openai/codex), logged in (`codex login`). The model is set in `config.json`.
-- Bambu Studio on the same computer, connected to the printer at least once: the serial number and access
-  code are read from its config. The LAN-mode access code can also go into `printer.json`:
-  `{"access_code": "..."}`.
-- A Telegram bot from @BotFather.
+- **Bambu Lab A1** (other Bambu models will likely work too, but this is untested).
+- **A Mac** that stays on during prints, on the same network as the printer.
+  (On-screen notifications and frame resizing use built-in macOS tools. On Linux everything else should work.)
+- **Python 3.10+** and the `paho-mqtt` library.
+- **Codex CLI** signed in to an OpenAI account (it has its own usage limits: when they run out, frames are not
+  checked, but everything else keeps working).
+- **Telegram** and your own bot (one minute with @BotFather).
 
-## Setup
+## Step-by-step setup
+
+### 1. Turn on LAN Only and Developer Mode on the printer
+
+On the printer screen: **Settings → (network / WLAN) → LAN Only Mode → on**. The **Access Code** appears there;
+you'll need it below. Further down the same menu turn on **Developer Mode**. The exact menu path depends on the
+firmware; see Bambu's wiki on [LAN Only](https://wiki.bambulab.com/en/knowledge-sharing/enable-lan-mode)
+and [Developer Mode](https://wiki.bambulab.com/en/knowledge-sharing/enable-developer-mode).
+
+In LAN Only the printer doesn't use the cloud or the Bambu Handy app. Prints are sent from Bambu Studio over the
+local network (or with `print_job.py` from this repo).
+
+You'll also need the printer's **serial number**: it is in the printer settings ("About") and on the label.
+
+### 2. Download and install dependencies
 
 ```bash
-cp config.example.json config.json      # ip may stay empty, the printer is found on the network
-python3 tg_setup.py                     # asks for the bot token; send the bot any message first
+git clone https://github.com/drenderyga-del/bambu-a1-print-watchdog.git
+cd bambu-a1-print-watchdog
+python3 -m pip install paho-mqtt
+```
+
+### 3. Codex CLI
+
+Install [Codex CLI](https://github.com/openai/codex) and sign in:
+
+```bash
+codex login
+```
+
+Check: `codex exec "say hi"` should answer.
+
+### 4. Printer settings
+
+```bash
+cp config.example.json config.json
+```
+
+Put the printer IP in `config.json` (shown in the printer's network settings). You can leave it empty and the
+watchdog will search the network.
+
+Create `printer.json` with the serial number and access code:
+
+```json
+{"serial": "SERIAL_NUMBER", "access_code": "ACCESS_CODE"}
+```
+
+If Bambu Studio on this Mac has already connected to the printer, you can skip this file: the watchdog reads
+the serial and code from Bambu Studio's settings.
+
+### 5. Telegram bot
+
+1. In Telegram, send [@BotFather](https://t.me/BotFather) the `/newbot` command and pick a name.
+   It replies with a **token** like `123456:ABC...`.
+2. Open your new bot and send it anything (for example "hi").
+3. Run:
+   ```bash
+   python3 tg_setup.py
+   ```
+   The script asks for the token, finds your chat and sends "Сторож печати подключён" (watchdog connected) to it.
+   The token and chat id are stored in `telegram.json`. The bot only listens to that chat.
+
+### 6. Start
+
+```bash
 nohup /bin/bash run.sh >/dev/null 2>&1 &
 ```
 
-`run.sh` keeps the watchdog running and restarts it as a new process. The log is `monitor.log`.
-To stop: `pkill -f run.sh; pkill -f monitor.py`.
+Within half a minute a pinned card with the printer status appears in the bot. That's it.
 
-The AI compares frames with a preview taken from the 3mf in neighbouring folders
-(`../<project>/<name>.3mf`), matched by the job name on the printer, so keep the 3mf next to it under
-the same name it was printed with.
+## Everyday use
 
-### config.json
+- **Send prints as usual** from Bambu Studio. The watchdog notices the print start, pins a new card and starts
+  checking frames.
+- **For the AI to compare frames with the model**, keep the sliced 3mf in a neighbouring folder under the same
+  name it was printed with: `../<project>/<name>.3mf`. Without it the check still works, just without a preview.
+- **The card** at the top of the chat: progress, time left and ETA, layer, temperatures, the last AI check, the
+  spool and what is left on it including the current print. Buttons: 📷 Photo, ⏸ Pause (asks to confirm), 🧵 Spools.
+- **A pause from the watchdog**: you get the frame and ▶️ Resume / ⏹ Stop buttons. Look at the printer and decide.
+- **Spools**: 🧵 Spools → the list with what's left. Tap a spool to put it on the printer, record its weight after
+  weighing, or remove it. ➕ New spool walks you through type, colour (button, word or HEX), grams and name.
+- **Changing spools mid-print**: swap the spool, then press "Put on printer" on the new one. The print's usage is
+  split between the spools.
+- **Usage**: 📈 Usage → a table for 7/30/90/365 days.
+- **Ask in plain text**: "how long is left?", "is the spool enough?" — Codex answers.
+- Text commands also work: `/status`, `/photo`, `/spools`, `/add PLA 68724D 750 Name`,
+  `/left 2 430` (spool #2 has 430 g left), `/use 2`, `/del 2`, `/stats 7`, `/help`.
 
-| key | meaning |
+### Starting prints from the terminal (optional)
+
+`print_job.py` sends a sliced 3mf to the printer over the network:
+
+```bash
+python3 print_job.py info  model_print.3mf                  # plates, time, grams, printer state
+python3 print_job.py send  model_print.3mf --plate 1        # upload only
+python3 print_job.py send  model_print.3mf --plate 1 --yes  # upload and start
+python3 print_job.py status | pause | resume | stop
+```
+
+## Start, stop, check
+
+| what | command |
 |---|---|
-| `ip` | printer IP (empty: search the network) |
-| `frame_every_s` | how often to grab a frame, s |
-| `ai_every_s` | how often to send a frame to the AI, s |
-| `ai_model` | Codex model |
-| `auto_pause` | `false`: notify only, never pause |
-| `keep_frames` | how many frames to keep |
+| start | `nohup /bin/bash run.sh >/dev/null 2>&1 &` |
+| is it running | `pgrep -fl monitor.py` |
+| what's happening | `tail -f monitor.log` |
+| stop | `pkill -f run.sh; pkill -f monitor.py` |
+| after editing the code | `pkill -f monitor.py` (`run.sh` starts the new version in 30 s) |
 
-## Bot commands
+After a Mac restart, start the watchdog again. The Mac must not sleep during a print
+(for example `caffeinate -s` in a separate terminal window, or the "Prevent sleep" setting).
 
-The menu at the bottom: Status, Photo, Spools, Usage. Text commands still work:
-`/add PLA 68724D 750 Name`, `/left 2 430`, `/use 2`, `/del 2`, `/stats 7`.
+## Settings
 
-`print_job.py` starts prints over the network: `info <file.3mf>`, `send <file.3mf> --plate N [--yes]`,
-`status`, `pause`, `resume`, `stop`.
+`config.json`:
 
-## Secrets
+| key | meaning | default |
+|---|---|---|
+| `ip` | printer IP (empty: search the network) | — |
+| `frame_every_s` | how often to grab a frame, seconds | 90 |
+| `ai_every_s` | how often to check a frame with the AI, seconds | 180 |
+| `ai_model` | Codex model | — |
+| `auto_pause` | `false`: only send a warning, never pause | `true` |
+| `keep_frames` | how many frames to keep in `frames/` | 200 |
 
-`telegram.json`, `printer.json`, `config.json` and all working files (frames, logs, spools) are in
-`.gitignore`. Do not commit them.
+The AI instructions (what counts as a failure) are in `prompt.txt`; adjust them for your models.
+
+## Troubleshooting
+
+- **The card doesn't update / no alerts.** Check `pgrep -fl monitor.py` and the end of `monitor.log`.
+  If there's no process, start `run.sh` again.
+- **"принтер не найден в сети" (printer not found) in the log.** Make sure the printer is on and on the same
+  network, put its IP in `config.json`. `run.sh` retries every 30 seconds.
+- **"ПРИНТЕР ОТКЛОНИЛ ПАУЗУ" (printer rejected the pause).** Developer Mode is off.
+- **"КАДРЫ НЕ ПРОВЕРЯЮТСЯ" (frames are not being checked).** Codex isn't answering, usually because the limit
+  ran out. The watchdog retries every 3 minutes and tells you when checks are back. There is no auto-pause
+  meanwhile.
+- **False pauses.** Lattice parts, supports and brims sometimes worry the AI. Press Resume: that frame becomes
+  normal for this print. If it happens a lot, add explanations to `prompt.txt`.
+- **The access code changed** (can happen after a firmware update or toggling LAN Only). Update `printer.json`
+  and restart the watchdog.
+
+## Files
+
+| file | what it is |
+|---|---|
+| `monitor.py` | the watchdog: printer link, camera, AI check, pause, Telegram |
+| `bot_ui.py` | bot interface: card, spools, add-spool wizard, usage |
+| `filament.py` | spool and usage tracking |
+| `run.sh` | keeps the watchdog running and restarts it |
+| `print_job.py` | sending and starting prints over the network |
+| `tg_setup.py` | connecting the Telegram bot |
+| `prompt.txt`, `verdict_schema.json` | instructions and answer format for the AI |
+| `widgets/` | Telegram HTML widgets for the card and spools (Telegram currently refuses them, see below) |
+
+Secrets (`telegram.json`, `printer.json`, `config.json`) and working files (frames, logs, the spool list, usage)
+are in `.gitignore` and never go into the repository.
+
+**About widgets.** Bot API 10.4 (November 2026) added in-chat HTML widgets, and they are already made for the card
+and the spools. But since mid-November Telegram refuses widgets from regular bots
+(`INPUT_MEDIA_WIDGET_NOT_ALLOWED`). So the bot shows the same content as messages with tables and coloured buttons,
+and will switch to widgets by itself once they are allowed.
 
 ## License
 
