@@ -96,7 +96,36 @@ def notify(title, text, photo=None, buttons=None):
     s = lambda x: x.replace('\\', '\\\\').replace('"', '\\"')
     subprocess.run(['osascript', '-e',
                     f'display notification "{s(text)}" with title "{s(title)}" sound name "Submarine"'])
-    threading.Thread(target=telegram, args=(f'🖨 {title}\n{text}', photo, buttons), daemon=True).start()
+    head = title if title[:1] and not title[:1].isalnum() else f'🖨 {title}'
+    threading.Thread(target=telegram, args=(f'{head}\n{text}', photo, buttons), daemon=True).start()
+
+
+_HMS = None
+
+
+def hms_text(code):
+    global _HMS
+    if _HMS is None:
+        _HMS = {}
+        dirs = ['/Applications/BambuStudio.app/Contents/Resources/hms',
+                os.path.expanduser('~/Library/Application Support/BambuStudio/hms/local'),
+                os.path.expanduser('~/Library/Application Support/BambuStudio/hms/cloud')]
+        order = [f'hms_{l}_{m}.json' for l in ('en', 'ru') for m in ('093', '22E', '039', '26A')]
+        for name in order:
+            for d in dirs:
+                try:
+                    data = json.load(open(os.path.join(d, name))).get('data', {})
+                except (OSError, ValueError):
+                    continue
+                for sect in data.values():
+                    for arr in (sect.values() if isinstance(sect, dict) else []):
+                        for e in arr if isinstance(arr, list) else []:
+                            if e.get('ecode') and e.get('intro'): _HMS[e['ecode'].upper()] = e['intro']
+    return _HMS.get(code.upper())
+
+
+def fmt_code(code):
+    return '-'.join(code[i:i + 4] for i in range(0, len(code), 4))
 
 
 def restart():
@@ -230,7 +259,8 @@ class Watch:
     def __init__(self):
         self.sn, self.code = creds()
         self.ip = find_ip()
-        self.state = {}; self.prev_state = None; self.prev_err = 0; self.prev_hms = '[]'
+        self.state = {}; self.prev_state = None; self.prev_err = 0; self.prev_hms = '[]'; self.prev_codes = set(); self.seeded = False
+        self.inc = None; self.inc_lock = threading.Lock()
         self.lock = threading.Lock()
         self.own_pause = None
         self.last_ai = 0
@@ -287,21 +317,23 @@ class Watch:
                     log('филамент:', txt)
                     threading.Thread(target=telegram, args=(f'🧵 {self.job["task"]}: {txt}',), daemon=True).start()
                 if self.prev_state is not None and gs in ('PAUSE', 'FAILED', 'FINISH') and not mine:
-                    self.notify_fresh(f'Принтер: {gs}', f'{name} — {st.get("mc_percent")}%',
-                                      RESUME_KB if gs == 'PAUSE' else None)
+                    self.incident(state=gs)
                 log('состояние', self.prev_state, '->', gs)
                 self.prev_state = gs
             if self.job and not self.job['done'] and gs in ('RUNNING', 'PAUSE'):
                 p = max(self.job['pct'], st.get('mc_percent') or 0)
                 if p != self.job['pct']: self.job['pct'] = p; self.save_job()
             err = st.get('print_error', 0)
+            if not self.seeded:
+                self.seeded = True; self.prev_err = err
+                self.prev_codes = {f'{h.get("attr", 0):08X}{h.get("code", 0):08X}' for h in st.get('hms', [])}
             if err and err != self.prev_err:
-                self.notify_fresh('Принтер: ошибка', f'код {err:08X} — {name}')
+                c = f'{err:08X}'; self.incident(line=f'{hms_text(c) or "ошибка принтера"} ({fmt_code(c)})')
             self.prev_err = err
-            hms = json.dumps(st.get('hms', []))
-            if hms != '[]' and hms != self.prev_hms:
-                notify('Принтер: HMS', hms[:150])
-            self.prev_hms = hms
+            codes = {f'{h.get("attr", 0):08X}{h.get("code", 0):08X}' for h in st.get('hms', [])}
+            for c in sorted(codes - self.prev_codes):
+                self.incident(line=f'{hms_text(c) or "предупреждение принтера"} ({fmt_code(c)})')
+            self.prev_codes = codes
             json.dump(st, open(os.path.join(HERE, 'status.json'), 'w'), ensure_ascii=False, indent=1)
 
     def pause(self, verdict, reason):
@@ -320,11 +352,42 @@ class Watch:
         ok = self.state.get('gcode_state') == 'PAUSE'
         if not ok: self.own_pause = None
         rejected = any(h.get('attr') == 0x05000400 and h.get('code') == 0x00010007 for h in self.state.get('hms', []))
-        title = ('ПАУЗА: ' if ok else
-                 'ПРИНТЕР ОТКЛОНИЛ ПАУЗУ (нужен Developer Mode), ЖМИ САМ: ' if auto and rejected else
-                 'НЕ УДАЛОСЬ ПОСТАВИТЬ НА ПАУЗУ: ' if auto else 'СБОЙ?: ') + verdict
-        notify(title, f'{reason} ({self.state.get("mc_percent")}%)', os.path.join(FRAMES, f'PAUSE_{stamp}.jpg'),
-               RESUME_KB if ok else None)
+        title = ('⏸ Сторож поставил паузу' if ok else
+                 '❗️ Принтер отклонил паузу (нужен Developer Mode), остановите сами' if auto and rejected else
+                 '❗️ Не удалось поставить паузу' if auto else '⚠️ Похоже на сбой')
+        st = self.state
+        notify(title, f'{st.get("subtask_name") or ""} · {st.get("mc_percent")}%, слой {st.get("layer_num")}/'
+               f'{st.get("total_layer_num")}\n\nCodex: {reason}\n\nЕсли всё в порядке, нажмите «Продолжить».',
+               os.path.join(FRAMES, f'PAUSE_{stamp}.jpg'), RESUME_KB if ok else None)
+
+    def incident(self, line=None, state=None):
+        with self.inc_lock:
+            if not self.inc: self.inc = {'lines': [], 'state': None, 'timer': None}
+            if line and line not in self.inc['lines']: self.inc['lines'].append(line)
+            if state: self.inc['state'] = state
+            if self.inc['timer']: self.inc['timer'].cancel()
+            self.inc['timer'] = threading.Timer(8, self.flush_incident); self.inc['timer'].daemon = True
+            self.inc['timer'].start()
+
+    def flush_incident(self):
+        with self.inc_lock:
+            inc, self.inc = self.inc, None
+        if not inc: return
+        st = self.state; gs = inc['state'] or st.get('gcode_state')
+        name = st.get('subtask_name') or ''; pct = st.get('mc_percent') or 0
+        head = {'PAUSE': '⏸ Принтер на паузе', 'FAILED': '⛔️ Печать остановлена',
+                'FINISH': '✅ Печать готова'}.get(inc['state'] or '', '⚠️ Принтер сообщает о проблеме')
+        sub = name if inc['state'] == 'FINISH' else f'{name} · {pct}%, слой {st.get("layer_num")}/{st.get("total_layer_num")}'
+        body = sub + ('\n\n' + '\n'.join('• ' + l for l in inc['lines']) if inc['lines'] else '')
+        if gs == 'PAUSE' and inc['lines']:
+            body += '\n\nПосмотрите на принтер и, когда всё поправите, нажмите «Продолжить» здесь или на экране принтера.'
+        kb = RESUME_KB if gs == 'PAUSE' else None
+        if gs in ('RUNNING', 'PAUSE', 'PREPARE', 'FINISH', 'FAILED'):
+            try:
+                save_frame(grab_frame(self.ip, self.code))
+            except Exception as e:
+                log('свежий кадр для уведомления не получен:', e)
+        notify(head, body, os.path.join(FRAMES, 'latest.jpg'), kb)
 
     def notify_fresh(self, title, text, buttons=None):
         def go():
