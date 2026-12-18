@@ -212,31 +212,40 @@ def codex_error(r):
     return errs[-1][7:] if errs else f'код {r.returncode}'
 
 
-def ai_check(path, st, ref, ref_desc, ok_frame=None):
-    out = os.path.join(HERE, '.verdict.json')
+def ai_check(path, st, ref, ref_desc, ok_frame=None, first=None, effort='low', prev=None):
+    out = os.path.join(HERE, f'.verdict_{os.getpid()}_{threading.get_ident()}.json')
     if os.path.exists(out): os.remove(out)
     prompt = open(os.path.join(HERE, 'prompt.txt')).read()
     prog = (f"\nПрогресс: {st.get('mc_percent')}%, слой {st.get('layer_num')} из {st.get('total_layer_num')}"
             f" — деталь сейчас примерно на {st.get('layer_num', 0) * 100 // max(st.get('total_layer_num') or 1, 1)}% своей высоты.")
-    imgs = ['-i', path]
+    imgs = ['-i', path]; n = 1
     if ref:
-        imgs += ['-i', ref]
-        prompt += (f"\nПервая картинка — кадр с камеры. Вторая — превью из слайсера, как деталь должна выглядеть "
-                   f"целиком ({ref_desc}). Сравни: на столе должна стоять недопечатанная (нижняя) часть этой модели, "
-                   f"в том же положении. Если её нет, она лежит, сдвинута или выглядит иначе — это сбой.")
+        imgs += ['-i', ref]; n += 1
+        prompt += (f"\nПервая картинка — кадр с камеры. Вторая — превью из слайсера ({ref_desc}), только чтобы ты знал, "
+                   f"какой формы модель; на столе её недопечатанный низ. Отличия от превью сами по себе — не сбой.")
     if ok_frame:
-        imgs += ['-i', ok_frame['frame']]
-        prompt += (f"\nПоследняя картинка — кадр этой же печати на слое {ok_frame['layer']}: тогда сторож заподозрил сбой "
+        imgs += ['-i', ok_frame['frame']]; n += 1
+        prompt += (f"\nКартинка №{n} — кадр этой же печати на слое {ok_frame['layer']}: тогда сторож заподозрил сбой "
                    f"(«{ok_frame['reason']}»), человек подошёл, проверил, всё нормально, печать продолжена. "
                    f"То, что было на том кадре, — норма для этой детали (в т.ч. отличие от превью). "
                    f"suspect/fail ставь только если по сравнению с ним появилось что-то НОВОЕ: нити, сдвиг, падение, ком.")
+    if prev:
+        imgs += ['-i', prev[0]]; n += 1
+        prompt += (f"\nКартинка №{n} — кадр этой же печати {prev[1]} мин назад, тогда всё было нормально. Сравни с ним "
+                   f"свежий кадр (картинка №1): если деталь, которая там стояла, исчезла, упала, сдвинулась по столу "
+                   f"или на её месте комок/нити — fail. Если деталь на месте и просто стала выше — ok.")
+    if first:
+        imgs += ['-i', first[0]]; n += 1
+        prompt += (f"\nКартинка №{n} — кадр минуту назад, на нём заподозрили брак: «{first[1]}». Это перепроверка "
+                   f"по свежему кадру (картинка №1): если тот же признак брака на нём есть — fail, "
+                   f"если на свежем кадре всё нормально или признак не подтверждается — ok или unclear.")
     prompt += prog
-    cmd = ['codex', 'exec', '-m', CFG.get('ai_model', 'gpt-6-luna'), '-c', 'model_reasoning_effort=low',
+    cmd = ['codex', 'exec', '-m', CFG.get('ai_model', 'gpt-6-luna'), '-c', f'model_reasoning_effort={effort}',
            '--ephemeral', '--skip-git-repo-check', '--ignore-rules', '-s', 'read-only', '-C', '/tmp',
            '--output-schema', os.path.join(HERE, 'verdict_schema.json'), '-o', out] + imgs + ['--', prompt]
     r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
     if not os.path.exists(out): raise RuntimeError(codex_error(r))
-    d = json.load(open(out))
+    d = json.load(open(out)); os.remove(out)
     return d['verdict'], d['reason']
 
 
@@ -260,7 +269,9 @@ class Watch:
         self.sn, self.code = creds()
         self.ip = find_ip()
         self.state = {}; self.prev_state = None; self.prev_err = 0; self.prev_hms = '[]'; self.prev_codes = set(); self.seeded = False
-        self.inc = None; self.inc_lock = threading.Lock()
+        self.inc = None; self.inc_lock = threading.Lock(); self.ok_hist = []
+        for f in os.listdir(FRAMES):
+            if f.startswith('ok_'): os.remove(os.path.join(FRAMES, f))
         self.lock = threading.Lock()
         self.own_pause = None
         self.last_ai = 0
@@ -622,14 +633,41 @@ class Watch:
                             if okf.get('subtask') != sub or not os.path.exists(okf['frame']): okf = None
                         except (OSError, ValueError):
                             pass
-                        v, r = ai_check(os.path.join(FRAMES, 'latest.jpg'), dict(self.state), ref, ref_desc, okf)
+                        hist = [h for h in getattr(self, 'ok_hist', []) if h[2] == sub and os.path.exists(h[1])]
+                        old = [h for h in hist if time.time() - h[0] >= 480]
+                        prev = (old[-1][1], int((time.time() - old[-1][0]) // 60)) if old else None
+                        v, r = ai_check(os.path.join(FRAMES, 'latest.jpg'), dict(self.state), ref, ref_desc, okf,
+                                        prev=prev)
+                        if v == 'ok':
+                            okp = os.path.join(FRAMES, f'ok_{int(time.time())}.jpg')
+                            subprocess.run(['cp', os.path.join(FRAMES, 'latest.jpg'), okp])
+                            hist.append((time.time(), okp, sub))
+                            keep = hist[-6:]
+                            for h in hist[:-6]:
+                                try: os.remove(h[1])
+                                except OSError: pass
+                            self.ok_hist = keep
                         log('Codex:', v, '-', r)
                         if ai_fails >= 2: notify('Сторож печати', 'Codex снова проверяет кадры')
                         ai_fails = 0
                         open(os.path.join(HERE, 'verdicts.log'), 'a').write(
                             f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v}\t{r}\n')
                         if v in ('fail', 'suspect') and self.state.get('gcode_state') == 'RUNNING':
-                            self.pause(v, r)
+                            first = os.path.join(FRAMES, 'suspect_first.jpg')
+                            subprocess.run(['cp', os.path.join(FRAMES, 'latest.jpg'), first])
+                            time.sleep(45)
+                            try:
+                                save_frame(grab_frame(self.ip, self.code))
+                                v2, r2 = ai_check(os.path.join(FRAMES, 'latest.jpg'), dict(self.state), ref, ref_desc,
+                                                  okf, (first, r), 'medium', prev)
+                            except Exception as e:
+                                log('перепроверка не удалась, повторю на следующем кадре:', e)
+                                self.last_ai = 0; v2, r2 = 'unclear', ''
+                            log('Codex, перепроверка:', v2, '-', r2)
+                            open(os.path.join(HERE, 'verdicts.log'), 'a').write(
+                                f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v2}\tперепроверка: {r2}\n')
+                            if v2 == 'fail' and self.state.get('gcode_state') == 'RUNNING':
+                                self.pause(v2, r2)
                     except Exception as e:
                         ai_fails += 1; log('Codex не ответил:', e)
                         if ai_fails == 2:

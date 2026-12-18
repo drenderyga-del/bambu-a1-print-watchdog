@@ -1,3 +1,4 @@
-{"type":"object","additionalProperties":false,"required":["verdict","reason"],
- "properties":{"verdict":{"type":"string","enum":["ok","suspect","fail","unclear"]},
+{"type":"object","additionalProperties":false,"required":["seen","verdict","reason"],
+ "properties":{"seen":{"type":"string"},
+               "verdict":{"type":"string","enum":["ok","suspect","fail","unclear"]},
                "reason":{"type":"string"}}}
