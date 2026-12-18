@@ -18,3 +18,4 @@ monitor.log
 .last_restart
 .restarted
 __pycache__/
+.DS_Store
