@@ -101,6 +101,12 @@ def notify(title, text, photo=None, buttons=None):
 
 
 _HMS = None
+TOPICS = [(r'закончил|пуст|run ?out', '🧵 Закончился пластик на катушке.',
+           'Вставьте новую катушку, заправьте пруток и нажмите «Продолжить».'),
+          (r'запута|застрял|заклин|tangl|stuck', '🧶 Пруток запутался или застрял на катушке.',
+           'Распутайте пруток, проверьте, что катушка крутится, и нажмите «Продолжить».'),
+          (r'экструз|выдавлен|засор|clog', '💧 Пластик плохо выходит из сопла.',
+           'Проверьте сопло и подачу прутка, потом нажмите «Продолжить».')]
 
 
 def hms_text(code):
@@ -326,7 +332,8 @@ class Watch:
                     txt = filament.record(self.job['task'], self.job['grams'] or filament.plate_grams(self.job['task']),
                                           100 if fin else self.job['pct'], fin, st.get('vt_tray'))
                     log('филамент:', txt)
-                    threading.Thread(target=telegram, args=(f'🧵 {self.job["task"]}: {txt}',), daemon=True).start()
+                    if gs in ('FINISH', 'FAILED') and self.prev_state is not None: self.incident(extra=f'🧵 {txt}')
+                    else: threading.Thread(target=telegram, args=(f'🧵 {self.job["task"]}: {txt}',), daemon=True).start()
                 if self.prev_state is not None and gs in ('PAUSE', 'FAILED', 'FINISH') and not mine:
                     self.incident(state=gs)
                 log('состояние', self.prev_state, '->', gs)
@@ -371,11 +378,12 @@ class Watch:
                f'{st.get("total_layer_num")}\n\nCodex: {reason}\n\nЕсли всё в порядке, нажмите «Продолжить».',
                os.path.join(FRAMES, f'PAUSE_{stamp}.jpg'), RESUME_KB if ok else None)
 
-    def incident(self, line=None, state=None):
+    def incident(self, line=None, state=None, extra=None):
         with self.inc_lock:
             if not self.inc: self.inc = {'lines': [], 'state': None, 'timer': None}
             if line and line not in self.inc['lines']: self.inc['lines'].append(line)
             if state: self.inc['state'] = state
+            if extra: self.inc['extra'] = extra
             if self.inc['timer']: self.inc['timer'].cancel()
             self.inc['timer'] = threading.Timer(8, self.flush_incident); self.inc['timer'].daemon = True
             self.inc['timer'].start()
@@ -389,9 +397,21 @@ class Watch:
         head = {'PAUSE': '⏸ Принтер на паузе', 'FAILED': '⛔️ Печать остановлена',
                 'FINISH': '✅ Печать готова'}.get(inc['state'] or '', '⚠️ Принтер сообщает о проблеме')
         sub = name if inc['state'] == 'FINISH' else f'{name} · {pct}%, слой {st.get("layer_num")}/{st.get("total_layer_num")}'
-        body = sub + ('\n\n' + '\n'.join('• ' + l for l in inc['lines']) if inc['lines'] else '')
-        if gs == 'PAUSE' and inc['lines']:
-            body += '\n\nПосмотрите на принтер и, когда всё поправите, нажмите «Продолжить» здесь или на экране принтера.'
+        lines, codes, hints = [], [], []
+        for l in inc['lines']:
+            m = re.match(r'(.*) \(([0-9A-F-]+)\)$', l)
+            text, code = (m.group(1), m.group(2)) if m else (l, None)
+            if code: codes.append(code)
+            topic = next((t for t in TOPICS if re.search(t[0], text, re.I)), None)
+            if topic:
+                if topic[1] not in lines: lines.append(topic[1]); hints.append(topic[2])
+            elif text not in lines and not (hints and code):
+                lines.append(text)
+        body = sub + ('\n\n' + '\n'.join(lines) if lines else '')
+        if gs == 'PAUSE' and (hints or lines):
+            body += '\n\n' + (hints[0] if hints else 'Посмотрите на принтер, поправьте и нажмите «Продолжить».')
+        if inc.get('extra'): body += '\n\n' + inc['extra']
+        if codes: body += f'\n\nкод {", ".join(codes)}'
         kb = RESUME_KB if gs == 'PAUSE' else None
         if gs in ('RUNNING', 'PAUSE', 'PREPARE', 'FINISH', 'FAILED'):
             try:
@@ -563,10 +583,15 @@ class Watch:
                     gs = self.state.get('gcode_state')
                     tg_api('answerCallbackQuery', {'callback_query_id': cq['id'],
                                                    'text': 'Продолжено' if gs == 'RUNNING' else f'Не получилось: {gs}'})
-                    tg_api('editMessageReplyMarkup', {'chat_id': msg['chat']['id'], 'message_id': msg['message_id'],
-                                                      'reply_markup': {'inline_keyboard': []}})
-                    telegram(f'▶️ Продолжено, слой {self.state.get("layer_num")}' if gs == 'RUNNING'
-                             else f'❗️ Продолжить не вышло, состояние {gs}')
+                    note = (f'▶️ Продолжено в {datetime.now():%H:%M}, слой {self.state.get("layer_num")}' if gs == 'RUNNING'
+                            else f'❗️ Продолжить не вышло, состояние {gs}')
+                    try:
+                        key = 'caption' if 'caption' in msg or 'photo' in msg else 'text'
+                        tg_api('editMessageCaption' if key == 'caption' else 'editMessageText',
+                               {'chat_id': msg['chat']['id'], 'message_id': msg['message_id'],
+                                key: (msg.get(key) or '')[:900] + '\n\n' + note, 'reply_markup': {'inline_keyboard': []}})
+                    except Exception as e:
+                        log('не удалось дописать сообщение о паузе:', e); telegram(note)
             except Exception as e:
                 log('Telegram бот:', e); time.sleep(10)
 
@@ -598,14 +623,14 @@ class Watch:
                 lost_since = lost_since or time.time()
                 if time.time() - lost_since > 180 and ping_ok(self.ip) and not port_open(self.ip, 8883, 5):
                     log('принтер пингуется, но сторож до него не достаёт — перезапуск')
-                    notify('Сторож печати', 'потерял связь с принтером (он в сети) — перезапускаюсь')
+                    log('потерял связь с принтером — тихий перезапуск')
                     open(restarted_flag, 'w').close()
                     restart()
             upd = self.state.get('updated')
             if (self.state.get('gcode_state') in ('RUNNING', 'PREPARE') and upd
                     and (datetime.now() - datetime.fromisoformat(upd)).total_seconds() > 300 and self.can_restart()):
                 log('принтер молчит с', upd, '— перезапуск')
-                notify('Сторож печати', f'принтер не присылает статус с {upd[11:16]} — перезапускаюсь')
+                log('тихий перезапуск')
                 open(restarted_flag, 'w').close()
                 restart()
             running = self.state.get('gcode_state') == 'RUNNING'
@@ -620,10 +645,10 @@ class Watch:
                     fails += 1; log('кадр не получен:', e)
                     if fails >= 3 and getattr(e, 'errno', None) == 65 and self.can_restart():
                         log('камера: No route to host, а принтер пингуется — перезапуск')
-                        notify('Сторож печати', 'потерял связь с камерой (принтер в сети) — перезапускаюсь')
+                        log('камера: тихий перезапуск')
                         open(restarted_flag, 'w').close()
                         restart()
-                    if fails == 5: notify('Сторож печати', 'камера не отвечает 5 раз подряд')
+                    if fails == 5 and running: notify('📷 Камера не отвечает', 'Кадры не проверяются, автопаузы нет. Сторож пробует переподключиться.')
                 if running and fails == 0 and time.time() - self.last_ai >= AI_EVERY:
                     self.last_ai = time.time()
                     try:
@@ -648,7 +673,8 @@ class Watch:
                                 except OSError: pass
                             self.ok_hist = keep
                         log('Codex:', v, '-', r)
-                        if ai_fails >= 2: notify('✅ Кадры снова проверяются', 'Codex ответил, автопауза работает.')
+                        if getattr(self, 'ai_alerted', False):
+                            self.ai_alerted = False; notify('✅ Кадры снова проверяются', 'Codex ответил, автопауза работает.')
                         ai_fails = 0
                         open(os.path.join(HERE, 'verdicts.log'), 'a').write(
                             f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v}\t{r}\n')
@@ -670,9 +696,10 @@ class Watch:
                                 self.pause(v2, r2)
                     except Exception as e:
                         ai_fails += 1; log('Codex не ответил:', e)
-                        if ai_fails == 2:
+                        if ai_fails == 3 and self.state.get('gcode_state') == 'RUNNING':
                             why = 'не ответил за 4 минуты' if isinstance(e, subprocess.TimeoutExpired) else str(e)[:120]
                             notify('⚠️ Кадры не проверяются', f'Codex {why}. Пока он молчит, автопаузы нет. Как ответит — напишу.')
+                            self.ai_alerted = True
             if '--once' in sys.argv:
                 time.sleep(3); break
             time.sleep(FRAME_EVERY)

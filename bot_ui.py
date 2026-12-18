@@ -103,7 +103,9 @@ class UI:
             htm = open(os.path.join(HERE, 'widgets', name + '.html')).read()
         except OSError:
             return None
+        if time.time() < getattr(self, 'widget_off_until', 0): return None
         r = self.api('sendWidget', {'chat_id': self.chat, 'html': htm, 'chat_data': data, 'allow_queries': True})
+        if 'NOT_ALLOWED' in (r.get('description') or ''): self.widget_off_until = time.time() + 86400
         return r['result']['message_id'] if r.get('ok') else None
 
     def widget_data(self, mid, data):
