@@ -648,7 +648,7 @@ class Watch:
                                 except OSError: pass
                             self.ok_hist = keep
                         log('Codex:', v, '-', r)
-                        if ai_fails >= 2: notify('Сторож печати', 'Codex снова проверяет кадры')
+                        if ai_fails >= 2: notify('✅ Кадры снова проверяются', 'Codex ответил, автопауза работает.')
                         ai_fails = 0
                         open(os.path.join(HERE, 'verdicts.log'), 'a').write(
                             f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v}\t{r}\n')
@@ -671,7 +671,8 @@ class Watch:
                     except Exception as e:
                         ai_fails += 1; log('Codex не ответил:', e)
                         if ai_fails == 2:
-                            notify('Сторож печати: КАДРЫ НЕ ПРОВЕРЯЮТСЯ', f'Codex не отвечает: {e}. Автопаузы нет, смотри сама.')
+                            why = 'не ответил за 4 минуты' if isinstance(e, subprocess.TimeoutExpired) else str(e)[:120]
+                            notify('⚠️ Кадры не проверяются', f'Codex {why}. Пока он молчит, автопаузы нет. Как ответит — напишу.')
             if '--once' in sys.argv:
                 time.sleep(3); break
             time.sleep(FRAME_EVERY)
