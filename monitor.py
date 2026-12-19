@@ -428,8 +428,17 @@ class Watch:
             for c in sorted(codes - self.prev_codes):
                 self.incident(line=f'{hms_text(c) or "предупреждение принтера"} ({fmt_code(c)})')
             self.prev_codes = codes
-            with open(os.path.join(HERE, 'status.json'), 'w') as f:
-                json.dump(st, f, ensure_ascii=False, indent=1)
+            # The CLI can read the status concurrently with every MQTT update.
+            status = os.path.join(HERE, 'status.json')
+            tmp = status + '.tmp'
+            try:
+                with open(tmp, 'w') as f:
+                    json.dump(st, f, ensure_ascii=False, indent=1)
+                os.replace(tmp, status)
+            except OSError:
+                try: os.remove(tmp)
+                except OSError: pass
+                raise
 
     def control_error(self, command, control_id):
         if (not control_id or control_id != self.control_id or command not in CONTROL_FROM

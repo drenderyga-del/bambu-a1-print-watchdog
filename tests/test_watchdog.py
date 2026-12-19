@@ -62,6 +62,22 @@ class WatchdogTests(unittest.TestCase):
         self.ui.on_callback({'id': 'cb', 'data': data,
                              'message': {'message_id': mid, 'chat': {'id': chat}, 'caption': 'Оповещение'}})
 
+    def test_interrupted_status_write_preserves_last_complete_report(self):
+        path = self.root / 'status.json'
+        before = path.read_bytes()
+        real_dump = json.dump
+        def interrupted(value, stream, **kwargs):
+            if 'status.json' in stream.name:
+                stream.write('{')
+                raise OSError('simulated disk failure')
+            return real_dump(value, stream, **kwargs)
+        with patch.object(monitor.json, 'dump', side_effect=interrupted), self.assertRaises(OSError):
+            self.report(nozzle_temper=180)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.root / 'status.json.tmp').exists())
+        self.report(nozzle_temper=205)
+        self.assertEqual(json.loads(path.read_text())['nozzle_temper'], 205)
+
     def test_old_confirmation_cannot_stop_another_pause_even_for_same_file(self):
         self.report(gcode_state='PAUSE')
         old = self.w.control_id
