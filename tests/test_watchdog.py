@@ -605,6 +605,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertNotIn('warned_spool', self.w.job)
 
     def complete_with_camera(self):
+        self.finish_queue = self.mocked(monitor, 'OUTBOX', Mock())
         self.mocked(monitor.threading, 'Timer')
         self.w.incident = monitor.Watch.incident.__get__(self.w)
         frame = self.root / 'camera.jpg'
@@ -632,6 +633,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(controls['inline_keyboard'][0][0]['callback_data'], 'finishpic:' + pid)
         self.notify.assert_not_called()
         self.local_notice.assert_called_once()
+        self.finish_queue.enqueue.assert_called_once_with('✅ Готово', None, None)
         self.assertEqual(len(filament.rows()), 1)
         self.ui.media_api.reset_mock()
         bot_ui.UI.refresh_card(self.ui)
@@ -699,7 +701,22 @@ class WatchdogTests(unittest.TestCase):
         self.assertNotIn('<b>', message)
         self.assertEqual(Path(photo).read_bytes(), b'finished print')
         self.assertIsNone(buttons)
+        self.finish_queue.enqueue.assert_not_called()
         self.local_notice.assert_not_called()
+
+    def test_finish_push_is_not_replayed_on_reconnect_or_periodic_card_refresh(self):
+        self.complete_with_camera()
+        self.w.flush_incident()
+        self.w.prev_state = None
+        self.report(gcode_state='FINISH')
+        self.w.flush_incident()
+        bot_ui.UI.refresh_card(self.ui)
+        self.report(gcode_state='IDLE')
+        self.report(gcode_state='FINISH')
+        self.w.flush_incident()
+        self.finish_queue.enqueue.assert_called_once_with('✅ Готово', None, None)
+        self.notify.assert_not_called()
+        self.assertEqual(len(filament.rows()), 1)
 
     def test_finish_without_card_or_ui_still_notifies(self):
         self.complete_with_camera()
@@ -753,6 +770,7 @@ class WatchdogTests(unittest.TestCase):
         self.w.flush_incident()
         self.notify.assert_called_once()
         self.assertIn('12345678', self.notify.call_args.args[1])
+        self.finish_queue.enqueue.assert_not_called()
 
     def test_short_job_cannot_send_delayed_second_card(self):
         started = self.w.job

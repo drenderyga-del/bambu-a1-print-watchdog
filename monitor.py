@@ -569,6 +569,7 @@ class Watch:
                 try: delivered = self.ui.finish_card(inc.get('print_id'))
                 except Exception as e: log('Не удалось обновить карточку:', type(e).__name__)
             if delivered:
+                important('✅ Готово')
                 local_notice(head, body)
                 return
         notify(head, body, photo, kb)
