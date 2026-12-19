@@ -28,18 +28,23 @@ def find_3mf(subtask):
     return f, stem, plate, ids.get(plate) or (m.group(1) if m else '1')
 
 
-def plate_grams(subtask):
+def plate_info(subtask):
     r = find_3mf(subtask)
     if not r: return None
     import xml.etree.ElementTree as ET
     try:
         for p in ET.fromstring(zipfile.ZipFile(r[0]).read('Metadata/slice_info.config')).iter('plate'):
             md = {m.get('key'): m.get('value') for m in p.findall('metadata')}
-            if md.get('index') == str(r[3]) and md.get('weight'):
-                return float(md['weight'])
+            if md.get('index') == str(r[3]):
+                return {'weight_g': float(md['weight']) if md.get('weight') else None,
+                        'filament': ', '.join(f"{f.get('type')} {f.get('color')}" for f in p.findall('filament'))}
     except Exception:
         pass
     return None
+
+
+def plate_grams(subtask):
+    return (plate_info(subtask) or {}).get('weight_g')
 
 
 def load():
@@ -91,12 +96,12 @@ def check_default(tray):
     spool = active(d)
     if not spool:
         if d['spools']:
-            return 'Катушка не выбрана. Напишите, например, «печатаем фиолетовым» или откройте /spools.'
+            return 'Какая катушка установлена? До выбора расход останется без привязки.'
         return None
     if not current: return None
     previous = d.get('selection') or {}
     last = previous.get('external') if previous.get('id') == spool['id'] else None
-    same = (current[1] == norm_color(spool['color'])
+    same = (current[1] == norm_color(spool.get('slicer_color') or spool['color'])
             and current[0].partition(' ')[0] == (spool.get('type') or '?').strip().upper().partition(' ')[0])
     # A manual choice wins even when External was already out of date.
     if current == last or same or (previous.get('id') == spool['id'] and not last):
@@ -108,9 +113,39 @@ def check_default(tray):
     d['active'] = None
     d['unconfirmed'] = spool['id']
     save(d)
-    return (f'Проверьте катушку. В External указано {current[0]} #{current[1]}, '
+    return (f'Какая катушка установлена? В External указано {current[0]} #{current[1]}, '
             f'раньше выбрана №{spool["id"]} · {spool.get("name") or spool["type"]}. '
-            'Напишите «печатаем» и цвет или название. До выбора расход останется без привязки.')
+            'До выбора расход останется без привязки.')
+
+
+def archive(d, sid):
+    """Move a confirmed empty spool out of circulation. Caller saves d."""
+    sp = get(d, sid)
+    if not sp: raise ValueError('Катушка не найдена. Проверьте /spools.')
+    sid = sp['id']
+    d['last_id'] = max(sid, d.get('last_id', 0))
+    d['spools'].remove(sp)
+    sp['balance_before_archive_g'] = sp['remaining_g']
+    sp['remaining_g'] = 0
+    sp['archived_at'] = datetime.now().isoformat(timespec='seconds')
+    d.setdefault('archive', []).append(sp)
+    if d.get('active') == sid: d['active'] = None
+    if d.get('unconfirmed') == sid: d.pop('unconfirmed')
+    if (d.get('selection') or {}).get('id') == sid: d.pop('selection')
+    return sp
+
+
+def restore(d, sid, grams):
+    sp = next((s for s in d.get('archive', []) if str(s['id']) == str(sid)), None)
+    if not sp or get(d, sid): raise ValueError('Нет такой катушки в архиве.')
+    if not math.isfinite(grams) or round(grams, 1) <= 0:
+        raise ValueError('Укажите взвешенный остаток от 0,1 г.')
+    d['archive'].remove(sp)
+    sp.pop('archived_at', None)
+    sp.pop('balance_before_archive_g', None)
+    sp['remaining_g'] = round(grams, 1)
+    d['spools'].append(sp)
+    return sp
 
 
 def add(type_, color, remaining, name=''):
@@ -193,6 +228,16 @@ def weigh(sid, remaining_g, task=None, pct=None, grams=None):
     if not s: raise ValueError(f'катушка #{sid} не найдена')
     remaining_g = float(remaining_g)
     if not math.isfinite(remaining_g) or remaining_g < 0: raise ValueError('остаток не может быть отрицательным')
+    if remaining_g == 0:
+        if task:
+            # Preserve every segment until the final usage record is written.
+            s['empty_after'] = task
+        else:
+            archive(d, sid)
+            save(d)
+            return 0
+    else:
+        s.pop('empty_after', None)
     if task is not None and pct is not None and grams is not None:
         remaining_g += used_now(task, grams, pct, sid)
     s['remaining_g'] = round(remaining_g, 1); save(d)
@@ -206,6 +251,24 @@ def _cost(s, used):
 
 
 def record(task, grams, percent, finished, tray=None, print_id=None):
+    message = _record(task, grams, percent, finished, tray, print_id)
+    d = load()
+    empty = [s for s in d['spools'] if s.get('empty_after') == task and task]
+    for sp in empty:
+        sp.pop('empty_after')
+        archive(d, sp['id'])
+        message += f"\n№{sp['id']} в архиве."
+    if empty: save(d)
+    return message
+
+
+def _low_stock(s):
+    if s['remaining_g'] <= 0 and not s.get('empty_after'):
+        return f" · проверьте вес или подтвердите конец командой /empty {s['id']}"
+    return ' ⚠️ заканчивается' if 0 < s['remaining_g'] < LOW_G else ''
+
+
+def _record(task, grams, percent, finished, tray=None, print_id=None):
     seg = segments(task, 100 if finished else (percent or 0))
     if seg is not None:
         try: os.remove(SPLIT)
@@ -226,7 +289,7 @@ def record(task, grams, percent, finished, tray=None, print_id=None):
                 s['remaining_g'] = round(s['remaining_g'] - used, 1)
                 price = f', ~{cost:.2f} ₽' if cost is not None else ''
                 parts.append(f'~{used} г с {label(s)}{price}, осталось ~{max(s["remaining_g"], 0):.0f} г'
-                             + (' ⚠️ заканчивается' if s['remaining_g'] < LOW_G else ''))
+                             + _low_stock(s))
             else:
                 parts.append(f'~{used} г с катушки не из списка')
         save(d)
@@ -250,8 +313,7 @@ def record_one(task, grams, percent, finished, tray=None, print_id=None):
     s['remaining_g'] = round(s['remaining_g'] - used, 1); save(d)
     price = f', ~{cost:.2f} ₽' if cost is not None else ''
     txt = f'ушло ~{used} г с катушки {label(s)}{price}, осталось ~{max(s["remaining_g"], 0):.0f} г'
-    if s['remaining_g'] < LOW_G: txt += ' ⚠️ заканчивается'
-    return txt
+    return txt + _low_stock(s)
 
 
 def label(s):
@@ -360,8 +422,8 @@ def ftp_grams(subtask):
     return next((w for i, w in plates if m and i == m.group(1)), None)
 
 
-def job_grams(subtask):
-    g = plate_grams(subtask)
+def job_grams(subtask, plate=None):
+    g = plate_grams(subtask) if plate is None else plate.get('weight_g')
     if g is None:
         try:
             g = ftp_grams(subtask)

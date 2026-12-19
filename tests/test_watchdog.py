@@ -371,6 +371,38 @@ class WatchdogTests(unittest.TestCase):
         self.w.client.publish.assert_not_called()
         self.ui.refresh_card.assert_called()
 
+    def test_missing_external_suggests_file_color_once_without_debit(self):
+        self.report(gcode_state='FINISH')
+        self.mocked(monitor, 'important')
+        filament.add('PLA Basic', '5E43B7', 400, 'Purple')
+        db = filament.load()
+        db['active'] = None
+        filament.save(db)
+        self.mocked(filament, 'plate_info', return_value={'weight_g': 50, 'filament': 'PLA #5E43B7'})
+        self.report(gcode_state='RUNNING', subtask_name='next', mc_percent=4)
+        self.w.fetch_weight(self.w.job)
+        self.report(vt_tray={'tray_color': '5E43B7FF', 'tray_type': 'PLA'})
+        monitor.important.assert_called_once()
+        self.assertIn('печатаем №1', monitor.important.call_args.args[0])
+        self.report(gcode_state='FINISH')
+        self.assertIsNone(filament.rows()[-1]['spool'])
+        self.assertEqual(filament.get(filament.load(), 1)['remaining_g'], 400)
+        self.w.client.publish.assert_not_called()
+
+    def test_inventory_commands_stay_local_and_archive_after_print(self):
+        self.w.ask_codex = Mock()
+        filament.add('PLA', '000000', 400, 'Black')
+        for cmd in ('/price 1 1250 1000', '/estimate 40', '/profile 1', '/empty 1'):
+            self.w.handle_text(cmd)
+        self.assertEqual(filament.active(filament.load())['price_rub'], 1250)
+        self.report(gcode_state='FINISH')
+        self.w.handle_text('/archive')
+        self.assertIn('Black', monitor.telegram.call_args.args[0])
+        self.assertEqual(filament.rows()[-1]['cost_rub'], 125)
+        self.assertIsNone(filament.load()['active'])
+        self.w.ask_codex.assert_not_called()
+        self.w.client.publish.assert_not_called()
+
     def test_new_external_setting_asks_once_and_accepts_late_choice(self):
         self.report(gcode_state='FINISH')
         self.mocked(monitor, 'important')
@@ -384,6 +416,8 @@ class WatchdogTests(unittest.TestCase):
         self.w.job['grams'] = 40
         monitor.important.assert_called_once()
         self.assertIn('External', monitor.important.call_args.args[0])
+        self.assertIn('печатаем №2', monitor.important.call_args.args[0])
+        self.assertIn('Purple', monitor.important.call_args.args[0])
         self.assertIsNone(filament.load()['active'])
         self.w.handle_text('печатаем фиолетовым')
         self.report(gcode_state='FINISH', mc_percent=100)
