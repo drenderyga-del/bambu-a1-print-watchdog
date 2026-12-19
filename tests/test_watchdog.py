@@ -38,6 +38,7 @@ class WatchdogTests(unittest.TestCase):
         self.mocked(monitor, 'log')
         self.mocked(monitor, 'telegram')
         self.notify = self.mocked(monitor, 'notify')
+        self.local_notice = self.mocked(monitor, 'local_notice')
         self.mocked(monitor, 'CFG', {'auto_pause': True})
         self.sleep = self.mocked(monitor.time, 'sleep')
         self.mocked(monitor, 'grab_frame', return_value=b'second')
@@ -602,6 +603,163 @@ class WatchdogTests(unittest.TestCase):
         filament.weigh(sid, 250)
         self.w.check_supply()
         self.assertNotIn('warned_spool', self.w.job)
+
+    def complete_with_camera(self):
+        self.mocked(monitor.threading, 'Timer')
+        self.w.incident = monitor.Watch.incident.__get__(self.w)
+        frame = self.root / 'camera.jpg'
+        frame.write_bytes(b'finished print')
+        self.mocked(monitor, 'save_frame', return_value=str(frame))
+        self.mocked(bot_ui.panel_art, 'status_card', return_value=b'card')
+        self.report(gcode_state='FINISH', mc_percent=100)
+        return self.w.job['print_id']
+
+    def test_finish_edits_existing_card_once_and_saves_the_exact_frame(self):
+        filament.add('PLA Basic', '5E43B7', 288.3, 'Purple')
+        self.w.job['grams'] = 15.8
+        pid = self.complete_with_camera()
+        self.w.flush_incident()
+        self.report(gcode_state='FINISH')
+        self.w.flush_incident()
+        self.ui.media_api.assert_called_once()
+        image, caption, controls, edit = self.ui.media_api.call_args.args
+        self.assertEqual((image, edit), (b'card', 10))
+        caption = caption.replace('\u202f', ' ')
+        self.assertIn('15,8 г', caption)
+        self.assertIn('осталось 272,5 г', caption)
+        self.assertNotIn('5E43B7', caption)
+        self.assertNotIn('PLA BASIC', caption)
+        self.assertEqual(controls['inline_keyboard'][0][0]['callback_data'], 'finishpic:' + pid)
+        self.notify.assert_not_called()
+        self.local_notice.assert_called_once()
+        self.assertEqual(len(filament.rows()), 1)
+        self.ui.media_api.reset_mock()
+        bot_ui.UI.refresh_card(self.ui)
+        self.ui.media_api.assert_not_called()
+        self.press('finishpic:' + pid)
+        self.assertEqual(self.ui.media_api.call_args.args[0], b'finished print')
+        self.w.client.publish.assert_not_called()
+
+    def test_finish_does_not_report_another_spool_after_a_change_or_reweigh(self):
+        filament.add('PLA', '5E43B7', 150, 'Purple <2>')
+        filament.add('PLA', '00AB00', 600, 'Green')
+        self.complete_with_camera()
+        filament.weigh(1, 300)
+        db = filament.load()
+        filament.switch(db, 2)
+        filament.save(db)
+        self.w.flush_incident()
+        text = self.ui.media_api.call_args.args[1]
+        text = text.replace('\u202f', ' ')
+        self.assertIn('Purple &lt;2&gt;', text)
+        self.assertIn('осталось 50 г', text)
+        self.assertNotIn('Green', text)
+        self.assertNotIn('300 г', text)
+
+    def test_split_finish_keeps_both_spools_and_does_not_guess_partial_price(self):
+        filament.add('PLA', '5E43B7', 300, 'Purple')
+        filament.add('PLA', '000000', 500, 'Black')
+        filament.set_price(1, 1200)
+        db = filament.load()
+        filament.switch(db, 2, 'box', 35)
+        filament.save(db)
+        self.complete_with_camera()
+        self.w.flush_incident()
+        caption = self.ui.media_api.call_args.args[1]
+        caption = caption.replace('\u202f', ' ')
+        for phrase in ('Purple', 'Black', '35 г', '65 г', '265 г', '435 г'):
+            self.assertIn(phrase, caption)
+        self.assertNotIn('₽', caption)
+        self.notify.assert_not_called()
+
+    def test_legacy_finish_uses_only_recorded_grams_after_a_reweigh(self):
+        filament.add('PLA', '5E43B7', 250, 'Purple')
+        pid = self.complete_with_camera()
+        path = self.root / 'history' / (pid + '.json')
+        data = json.loads(path.read_text())
+        data.pop('usage')
+        path.write_text(json.dumps(data))
+        filament.weigh(1, 700)
+        self.w.flush_incident()
+        caption = self.ui.media_api.call_args.args[1]
+        self.assertIn('100', caption)
+        self.assertNotIn('700', caption)
+        self.assertNotIn('осталось', caption)
+
+    def test_finish_fallback_when_telegram_cannot_edit_is_compact(self):
+        filament.add('PLA', '5E43B7', 250, 'Purple')
+        self.complete_with_camera()
+        self.ui.media_api.return_value = {'ok': False, 'description': 'No response'}
+        self.w.flush_incident()
+        self.notify.assert_called_once()
+        head, message, photo, buttons = self.notify.call_args.args
+        self.assertIn('готова', head)
+        self.assertIn('Purple', message)
+        self.assertNotIn('5E43B7', message)
+        self.assertNotIn('<b>', message)
+        self.assertEqual(Path(photo).read_bytes(), b'finished print')
+        self.assertIsNone(buttons)
+        self.local_notice.assert_not_called()
+
+    def test_finish_without_card_or_ui_still_notifies(self):
+        self.complete_with_camera()
+        self.ui.card = None
+        self.w.flush_incident()
+        self.notify.assert_called_once()
+        self.assertIn('без списания', self.notify.call_args.args[1])
+        self.ui.media_api.assert_not_called()
+
+    def test_finish_without_camera_keeps_card_and_text_fallback(self):
+        self.complete_with_camera()
+        monitor.grab_frame.side_effect = OSError('offline')
+        bot_ui.panel_art.status_card.return_value = None
+        self.w.flush_incident()
+        self.notify.assert_not_called()
+        self.ui.media_api.assert_not_called()
+        method, fields = self.ui.api.call_args.args
+        self.assertEqual(method, 'editMessageText')
+        self.assertIn('Готово', fields['text'])
+        self.assertIn('без списания', fields['text'])
+        self.assertNotIn('finishpic:', str(fields['reply_markup']))
+
+    def test_idle_after_finish_keeps_the_same_result_and_archived_frame(self):
+        pid = self.complete_with_camera()
+        self.w.flush_incident()
+        self.report(gcode_state='IDLE', subtask_name='')
+        self.assertEqual(self.ui.status_info()[0], 'FINISH')
+        self.assertIn('finishpic:' + pid, str(self.ui.card_kb(None)))
+        self.notify.assert_not_called()
+
+    def test_unmodified_final_card_is_a_success_and_not_a_duplicate(self):
+        self.complete_with_camera()
+        self.ui.media_api.return_value = {'ok': False, 'error_code': 400, 'description': 'message is not modified'}
+        self.w.flush_incident()
+        self.notify.assert_not_called()
+        self.local_notice.assert_called_once()
+
+    def test_stale_finish_cannot_overwrite_next_job(self):
+        self.complete_with_camera()
+        self.report(gcode_state='RUNNING', subtask_name='next', mc_percent=0)
+        self.w.flush_incident()
+        self.assertNotEqual(self.w.job['task'], 'box')
+        self.ui.media_api.assert_not_called()
+        self.notify.assert_called_once()
+        self.assertIn('Box', self.notify.call_args.args[1])
+        self.assertIsNone(self.notify.call_args.args[2])
+
+    def test_hms_is_not_silenced_when_finish_arrives_at_the_same_time(self):
+        self.complete_with_camera()
+        self.w.incident(line='Ошибка принтера (12345678)')
+        self.w.flush_incident()
+        self.notify.assert_called_once()
+        self.assertIn('12345678', self.notify.call_args.args[1])
+
+    def test_short_job_cannot_send_delayed_second_card(self):
+        started = self.w.job
+        self.complete_with_camera()
+        self.ui.send_card = Mock()
+        self.w.start_card(started)
+        self.ui.send_card.assert_not_called()
 
     def test_history_records_events_usage_and_exact_finish_photo(self):
         self.w.event('Изменение')

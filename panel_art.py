@@ -120,7 +120,7 @@ def status_card(state, name, pct, remaining, end, layer):
     d.rounded_rectangle((56, 51, 78, 73), radius=11, fill=accent)
     label(d, 96, 62, state_title, 32, accent, True)
     label(d, 54, 145, name or 'Bambu Lab A1', 48, '#F3F8FF', True, 570)
-    label(d, 51, 253, remaining if active else 'Bambu A1', 78, '#F3F8FF', True, 555)
+    label(d, 51, 253, remaining if active or state == 'FINISH' else 'Bambu A1', 78, '#F3F8FF', True, 555)
     label(d, 54, 336, end, 35, '#C7D4E2', width=570)
     label(d, 54, 412, layer, 34, '#A3B8CF', width=576)
     x, y, radius = 834, 240, 175
@@ -131,5 +131,10 @@ def status_card(state, name, pct, remaining, end, layer):
     bounds = (x-radius, y-radius, x+radius, y+radius)
     d.ellipse(bounds, outline='#2F4356', width=23)
     if pct: d.arc(bounds, -90, -90+3.6*min(100, pct), fill=accent, width=23)
-    label(d, x, y-5, f'{pct}%' if active or state in ('FINISH', 'FAILED') else 'A1', 87, '#F4FAFF', True, anchor='mm')
+    if state == 'FINISH':
+        points = [(x-77, y), (x-22, y+55), (x+83, y-57)]
+        d.line(points, fill=accent, width=26, joint='curve')
+        for px, py in points: d.ellipse((px-12, py-12, px+12, py+12), fill=accent)
+    else:
+        label(d, x, y-5, f'{pct}%' if active or state == 'FAILED' else 'A1', 87, '#F4FAFF', True, anchor='mm')
     return jpeg(img)

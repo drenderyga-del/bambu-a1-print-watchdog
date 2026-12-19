@@ -37,8 +37,10 @@ The Telegram chat also holds a pinned card with the live print status and keeps 
    It pauses only if the second verdict is `fail`, the same print is still running and auto-pause is enabled.
    Once the printer confirms the pause, the bot sends the frame with ▶️ Resume and ⏹ Stop buttons.
    If you press Resume, the watchdog treats that frame as normal for the rest of this print.
-3. **Telegram.** A status card is pinned at the top of the chat and updates every minute. Alerts arrive there
-   too: pause, error, print finished, "frames are not being checked" (for example, the Codex limit ran out).
+3. **Telegram.** The pinned card updates every minute. When the print finishes, it shows elapsed time,
+   usage and remaining weight per spool. Open the saved final frame with “Фото результата”.
+   If updating the card fails, the bot sends a separate summary. Pauses, errors and camera
+   monitoring outages still trigger separate alerts.
 4. **Spools.** You keep a list of spools in the bot. When a print finishes, the watchdog reads the print weight
    from the sliced 3mf and subtracts it from the spool that is on the printer.
 5. **Self-recovery.** On macOS a long-running process sometimes loses its route to devices on the local network

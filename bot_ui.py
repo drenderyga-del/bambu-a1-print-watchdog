@@ -87,6 +87,51 @@ def duration(minutes):
     return f'{minutes//60} ч {minutes%60:02d} мин' if minutes >= 60 else f'{minutes} мин'
 
 
+def friendly_name(task):
+    """Separate the project and named plate, leaving the actual job ID alone."""
+    title, _, plate = (task or '').partition('_print_')
+    title = re.sub(r'_print$', '', title).replace('_', ' ').strip() or 'Bambu A1'
+    title = re.sub(r'\bx(\d+)\b', r'×\1', title, flags=re.I)
+    if re.fullmatch(r'plate_1', plate): plate = ''
+    plate = re.sub(r'^plate_(\d+)$', r'Стол \1', plate).replace('_', ' ').strip()
+    return title[:1].upper() + title[1:], plate[:1].upper() + plate[1:]
+
+
+def grams(value):
+    return f'{value:.1f}'.removesuffix('.0').replace('.', ',') + '\u202fг'
+
+
+def finish_lines(result):
+    usage = result.get('usage') or {}
+    lines = []
+    parts = usage.get('spools') or []
+    for sp in parts[:5]:
+        name = short(sp.get('name') or 'Без катушки', 35)
+        color = dot(sp['color']) + ' ' if sp.get('color') else ''
+        used = sp.get('used_g')
+        line = f'{color}<b>{esc(name)}</b> · ' + (grams(used) if used is not None else 'расход неизвестен')
+        if sp.get('id') is None:
+            line += ' · без списания'
+        elif sp.get('archived'):
+            line += ' · в архиве'
+        elif sp.get('remaining_g') is not None:
+            left = sp['remaining_g']
+            if left <= 0: line += f"\nПроверьте вес или подтвердите /empty {sp['id']}"
+            else: line += ' · осталось ' + grams(left)
+        lines.append(line)
+    if len(parts) > 5: lines.append(f'Ещё катушек — {len(parts) - 5}')
+    if usage.get('cost_rub') is not None:
+        lines.append(f"Стоимость пластика · {usage['cost_rub']:.2f} ₽".replace('.', ','))
+    return '\n'.join(lines) or 'Нет данных о расходе.'
+
+
+def finish_text(task, result):
+    name, plate = friendly_name(task)
+    title = ' · '.join(filter(None, (name, plate)))
+    if 'minutes' in result: title += ' · ' + duration(result['minutes'])
+    return title + '\n' + html.unescape(re.sub(r'</?b>', '', finish_lines(result)))
+
+
 def pages(action, page, count, size):
     buttons = []
     if page > 0: buttons.append(btn('← Назад', f'{action}:{page-1}'))
@@ -279,9 +324,27 @@ class UI:
         except (OSError, ValueError):
             return None
 
-    def status_info(self):
+    def finished(self):
+        job = self.w.job or {}
+        if self.w.state.get('gcode_state') not in ('FINISH', 'IDLE') or not job.get('done'): return {}
+        if self.w.state.get('subtask_name') not in ('', None, job.get('task')): return {}
+        result = print_history.details(HERE, job.get('print_id'))
+        if result.get('state') != 'FINISH': return {}
+        if 'usage' not in result:
+            # Older jobs have ledger rows but no historical remaining balance.
+            try: result['usage'] = filament.finished_usage(job.get('print_id'), at_finish=False)
+            except (OSError, ValueError, KeyError): pass
+        return result
+
+    def status_info(self, result=None):
         st = dict(self.w.state)
         gs = st.get('gcode_state')
+        result = self.finished() if result is None else result
+        if gs == 'FINISH' or result:
+            name, plate = friendly_name(result.get('task') or st.get('subtask_name'))
+            elapsed = duration(result['minutes']) if 'minutes' in result else 'Готово'
+            end = 'Завершено в ' + result['end'][11:16] if result.get('end') else ''
+            return 'FINISH', name, 100, elapsed, end, plate
         active = gs in ('RUNNING', 'PREPARE', 'PAUSE')
         rem = st.get('mc_remaining_time')
         remain = duration(rem) if rem is not None and rem > 0 else 'Расчёт времени'
@@ -290,12 +353,18 @@ class UI:
         elif active: end = 'Уточняю время'
         else: end = 'Обновлено в ' + ((st.get('updated') or '')[11:16] or '—')
         layer = f"Слой {st.get('layer_num') or 0} из {st.get('total_layer_num') or '—'}" if active else ''
-        pct = 100 if gs == 'FINISH' else int(st.get('mc_percent') or 0) if active or gs == 'FAILED' else 0
-        name = st.get('subtask_name') if active or gs in ('FINISH', 'FAILED') else 'Сторож печати'
+        pct = int(st.get('mc_percent') or 0) if active or gs == 'FAILED' else 0
+        name = st.get('subtask_name') if active or gs == 'FAILED' else 'Сторож печати'
         return gs, name, pct, remain, end, layer
 
-    def card_html(self):
+    def card_html(self, result=None):
         st = self.w.state
+        result = self.finished() if result is None else result
+        if st.get('gcode_state') == 'FINISH' or result:
+            _, name, _, elapsed, end, plate = self.status_info(result)
+            title = ' · '.join(filter(None, (name, plate)))
+            timing = '  ·  '.join(filter(None, (elapsed if elapsed != 'Готово' else '', end)))
+            return '\n'.join(filter(None, (f'<b>Готово · {esc(title)}</b>', timing, finish_lines(result))))
         gs, name, pct, remain, end, layer = self.status_info()
         active = gs in ('RUNNING', 'PREPARE', 'PAUSE')
         title = {'RUNNING': 'Печать', 'PAUSE': 'Пауза', 'PREPARE': 'Подготовка', 'FINISH': 'Готово',
@@ -316,8 +385,12 @@ class UI:
         if active: rows.append('\n' + esc(self.ai_status(gs)[:280]))
         return '\n'.join(rows)
 
-    def card_kb(self, control_id):
+    def card_kb(self, control_id, result=None):
         gs = self.w.state.get('gcode_state')
+        result = self.finished() if result is None else result
+        if result.get('photo'):
+            return {'inline_keyboard': [[btn('Фото результата', 'finishpic:' + result['print_id']),
+                                         btn('Катушки', 'spools+')]]}
         row = [btn('Фото', 'photo')]
         if control_id and gs == 'RUNNING':
             row.append(btn('Пауза', f'pause?:{control_id}'))
@@ -327,14 +400,24 @@ class UI:
         if control_id and gs == 'PAUSE': rows += pause_keyboard(control_id)['inline_keyboard']
         return {'inline_keyboard': rows}
 
-    def render_card(self, edit=None):
-        token = self.w.control_id
-        info = self.status_info()
-        body = self.card_html()
-        key = (body, token, info)
+    def render_card(self, edit=None, *, finished_id=None):
+        with self.w.lock:
+            token = self.w.control_id
+            result = self.finished()
+            if finished_id and result.get('print_id') != finished_id:
+                return {'ok': False, 'description': 'different job'}
+            info = self.status_info(result)
+            body = self.card_html(result)
+            kb = self.card_kb(token, result)
+        key = (body, token, info, kb)
         if edit and self.card_text == key: return None
         caption = body.split('\n', 2)[-1] if info[0] in ('RUNNING', 'PAUSE', 'PREPARE') else body
-        result = self.rich(body, self.card_kb(token), plain=self.w.status_text(), edit=edit,
+        if info[0] == 'FINISH':
+            caption = finish_lines(result)
+            plain = html.unescape(re.sub(r'</?b>', '', body))
+        else:
+            plain = self.w.status_text()
+        result = self.rich(body, kb, plain=plain, edit=edit,
                            picture=lambda: panel_art.status_card(*info), caption=caption)
         if result.get('ok') or 'not modified' in result.get('description', ''):
             self.card_text = key
@@ -354,6 +437,17 @@ class UI:
             with open(CARD_FILE, 'w') as f: json.dump({'id': mid, 'media': mid in self.photos}, f)
             self.api('pinChatMessage', {'chat_id': self.chat, 'message_id': mid, 'disable_notification': True})
             if old: self.api('unpinChatMessage', {'chat_id': self.chat, 'message_id': old})
+
+    def finish_card(self, print_id):
+        # Only suppress the separate alert when this job's final card is visible.
+        with self.card_lock:
+            if not self.card or not print_id: return False
+            response = self.render_card(edit=self.card, finished_id=print_id)
+            if response is None or response.get('ok') or 'not modified' in response.get('description', ''):
+                return True
+            if any(x in response.get('description', '') for x in ('not found', "can't be edited")):
+                self.card = None
+            return False
 
     def refresh_card(self):
         if not self.card: return
@@ -710,6 +804,16 @@ class UI:
 
     def navigate(self, data, mid):
         action, _, value = data.partition(':')
+        if action == 'finishpic':
+            details = print_history.details(HERE, value)
+            if not details.get('photo'): return self.text('Фото этой печати больше нет в архиве.')
+            try: image = Path(details['photo']).read_bytes()
+            except OSError: return self.text('Не удалось открыть фото этой печати.')
+            name, plate = friendly_name(details.get('task'))
+            caption = ' · '.join(filter(None, (name, plate, details.get('end', '')[11:16])))
+            r = self.media_api(image, esc(caption), {'inline_keyboard': []}, None)
+            if not r.get('ok'): return self.text('Не удалось отправить фото. Попробуйте ещё раз.')
+            return r
         if action == 'spools+': return self.show_spools()
         if action == 'spools': return self.show_spools(mid)
         if action in ('list', 'pick'): return self.show_stock(mid, int(value), action == 'pick')

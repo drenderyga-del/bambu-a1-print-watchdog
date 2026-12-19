@@ -13,11 +13,12 @@ def _path(root, key, suffix):
     return Path(root) / 'history' / (key + suffix)
 
 
-def finish(root, job, state):
+def finish(root, job, state, usage=None):
     target = _path(root, job['print_id'], '.json')
     target.parent.mkdir(mode=0o700, exist_ok=True)
     fields = {k: job.get(k) for k in ('task', 'start', 'events', 'print_id')}
     fields.update(state=state, end=datetime.now().isoformat(timespec='seconds'))
+    if usage is not None: fields['usage'] = usage
     temp = target.with_suffix('.tmp')
     temp.write_text(json.dumps(fields, ensure_ascii=False))
     os.replace(temp, target)

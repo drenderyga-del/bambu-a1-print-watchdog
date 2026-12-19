@@ -115,9 +115,13 @@ def important(text, photo=None, buttons=None):
 
 def notify(title, text, photo=None, buttons=None):
     log('УВЕДОМЛЕНИЕ:', title, '-', text)
-    s = lambda x: x.replace('\\', '\\\\').replace('"', '\\"')
     head = title if title[:1] and not title[:1].isalnum() else f'🖨 {title}'
     important(f'{head}\n{text}', photo, buttons)
+    local_notice(title, text)
+
+
+def local_notice(title, text):
+    s = lambda x: x.replace('\\', '\\\\').replace('"', '\\"')
     try:
         subprocess.run(['osascript', '-e',
                         f'display notification "{s(text)}" with title "{s(title)}" sound name "Submarine"'], timeout=5)
@@ -393,7 +397,7 @@ class Watch:
                     self.save_job()
                     threading.Thread(target=self.fetch_weight, args=(job,), daemon=True).start()
                     if self.ui and self.prev_state is not None:
-                        threading.Thread(target=lambda: (time.sleep(20), self.ui.send_card()), daemon=True).start()
+                        threading.Thread(target=self.start_card, args=(job,), daemon=True).start()
                 if (gs in ('FINISH', 'FAILED', 'IDLE') and self.job and not self.job['done']
                         and (self.prev_state is not None or self.job['task'] == name)):
                     ident = self.job.setdefault('print_id', secrets.token_hex(16))
@@ -401,14 +405,21 @@ class Watch:
                     fin = gs == 'FINISH'
                     txt = filament.record(self.job['task'], self.job['grams'] or filament.plate_grams(self.job['task']),
                                           100 if fin else self.job['pct'], fin, st.get('vt_tray'), print_id=ident)
-                    try: print_history.finish(HERE, self.job, gs)
+                    usage = None
+                    if fin:
+                        try: usage = filament.finished_usage(ident)
+                        except (OSError, ValueError, KeyError) as e: log('Нет сводки расхода:', type(e).__name__)
+                    try: print_history.finish(HERE, self.job, gs, usage)
                     except (OSError, ValueError) as e: log('Не удалось сохранить сведения о печати:', type(e).__name__)
                     log('филамент:', txt)
-                    if gs in ('FINISH', 'FAILED') and self.prev_state is not None: self.incident(extra=f'🧵 {txt}')
+                    if fin:
+                        self.incident(state=gs)
+                    elif gs == 'FAILED' and self.prev_state is not None:
+                        self.incident(extra=f'🧵 {txt}')
                     else: important(f'🧵 {self.job["task"]}: {txt}')
                 if gs == 'PAUSE':
                     self.event('Автопауза · ' + self.own_pause[2] if mine else 'Пауза принтера')
-                if self.prev_state is not None and gs in ('PAUSE', 'FAILED', 'FINISH') and not mine:
+                if self.prev_state is not None and gs in ('PAUSE', 'FAILED') and not mine:
                     self.incident(state=gs)
                 log('состояние', self.prev_state, '->', gs)
                 self.prev_state = gs
@@ -549,7 +560,23 @@ class Watch:
         if photo and inc.get('print_id'):
             try: print_history.save_photo(HERE, inc['print_id'], photo, int(CFG.get('history_photos', 100)))
             except (OSError, ValueError) as e: log('Не удалось сохранить фото истории:', type(e).__name__)
+        if inc['state'] == 'FINISH' and not inc['lines']:
+            # Archiving the photo and alerting the Mac are independent of Telegram.
+            result = print_history.details(HERE, inc.get('print_id'))
+            body = bot_ui.finish_text(name, result)
+            delivered = False
+            if self.ui:
+                try: delivered = self.ui.finish_card(inc.get('print_id'))
+                except Exception as e: log('Не удалось обновить карточку:', type(e).__name__)
+            if delivered:
+                local_notice(head, body)
+                return
         notify(head, body, photo, kb)
+
+    def start_card(self, job):
+        time.sleep(20)
+        if self.job is job and not job['done'] and self.ui:
+            self.ui.send_card()
 
     def notify_fresh(self, title, text, buttons=None):
         def go():

@@ -367,6 +367,29 @@ def prints(rs):
     return out
 
 
+def finished_usage(print_id, *, at_finish=True):
+    """Snapshot the debited spools before another print or a reweigh changes them."""
+    if not print_id: return None
+    parts = [r for r in rows() if r.get('print_id') == print_id and r.get('finished')]
+    if not parts: return None
+    db = load()
+    stock = {s['id']: s for s in db.get('archive', []) + db['spools']}
+    by_spool = {}
+    for row in parts:
+        sid = row.get('spool')
+        sp = stock.get(sid, {})
+        item = by_spool.setdefault(sid, {
+            'id': sid, 'name': sp.get('name') or row.get('type'),
+            'color': row.get('color'), 'remaining_g': sp.get('remaining_g') if at_finish else None,
+            'archived': at_finish and bool(sp.get('archived_at')), 'used_g': None,
+        })
+        if row.get('used_g') is not None:
+            item['used_g'] = round((item['used_g'] or 0) + row['used_g'], 1)
+    total = prints(parts)[0]
+    return {'spools': list(by_spool.values()), 'used_g': total['used_g'],
+            'cost_rub': None if total['partial_cost'] else total['cost_rub']}
+
+
 def cost_summary(rs):
     entries = prints(rs)
     known = round(sum(r['cost_rub'] or 0 for r in entries), 2)
