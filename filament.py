@@ -1,4 +1,4 @@
-import glob, json, os, re, uuid, zipfile
+import glob, json, math, os, re, tempfile, uuid, zipfile
 from itertools import groupby
 from datetime import datetime, timedelta
 
@@ -50,7 +50,17 @@ def load():
 
 
 def save(d):
-    with open(SPOOLS, 'w') as f: json.dump(d, f, ensure_ascii=False, indent=1)
+    folder = os.path.dirname(SPOOLS) or '.'
+    fd, tmp = tempfile.mkstemp(prefix='.spools.', dir=folder, text=True)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, SPOOLS)
+    except Exception:
+        try: os.unlink(tmp)
+        except OSError: pass
+        raise
 
 
 def norm_color(c):
@@ -72,11 +82,22 @@ def active(d, tray=None):
 
 def add(type_, color, remaining, name=''):
     d = load()
-    sid = max([s['id'] for s in d['spools']] + [0]) + 1
+    sid = max([s['id'] for s in d['spools']] + [d.get('last_id', 0)]) + 1
+    d['last_id'] = sid
     d['spools'].append({'id': sid, 'type': type_.upper(), 'color': norm_color(color), 'name': name,
                         'remaining_g': float(remaining), 'added': datetime.now().isoformat(timespec='seconds')})
     if d.get('active') is None: d['active'] = sid
     save(d); return sid
+
+
+def set_price(sid, price_rub, net_g=1000):
+    price_rub = float(price_rub); net_g = float(net_g)
+    if not math.isfinite(price_rub) or not math.isfinite(net_g) or price_rub < 0 or net_g <= 0:
+        raise ValueError('цена неотрицательная, масса должна быть положительной')
+    d = load(); s = get(d, sid)
+    if not s: raise ValueError(f'катушка #{sid} не найдена')
+    s['price_rub'] = price_rub; s['net_g'] = net_g
+    save(d); return s
 
 
 def switch(d, new_id, task=None, pct=None):
@@ -106,51 +127,92 @@ def segments(task, end_pct):
 
 
 def used_now(task, grams, pct, sid):
-    if not grams: return 0
+    if not task or not grams or pct is None: return 0
     seg = segments(task, pct)
-    if seg is None: return grams * pct / 100
+    if seg is None:
+        d = load()
+        return grams * pct / 100 if str(d.get('active')) == str(sid) else 0
     return grams * sum(p for i, p in seg if i == sid) / 100
 
 
-def record(task, grams, percent, finished, tray=None):
+def live_left(spool, task, grams, pct):
+    if not spool: return 0.0
+    return max(float(spool.get('remaining_g', 0)) - used_now(task, grams, pct, spool.get('id')), 0.0)
+
+
+def forecast(spool, task, grams, pct, remaining_min):
+    left = live_left(spool, task, grams, pct)
+    need = max(float(grams or 0) * (100 - float(pct or 0)) / 100, 0.0)
+    deficit = max(need - left, 0.0)
+    minutes = None
+    if grams and remaining_min and grams > 0 and remaining_min > 0 and need > 0:
+        minutes = round(left / (need / float(remaining_min)), 1)
+    return {'left_g': round(left, 1), 'need_g': round(need, 1),
+            'deficit_g': round(deficit, 1), 'minutes_to_empty': minutes}
+
+
+def weigh(sid, remaining_g, task=None, pct=None, grams=None):
+    d = load(); s = get(d, sid)
+    if not s: raise ValueError(f'катушка #{sid} не найдена')
+    remaining_g = float(remaining_g)
+    if not math.isfinite(remaining_g) or remaining_g < 0: raise ValueError('остаток не может быть отрицательным')
+    if task is not None and pct is not None and grams is not None:
+        remaining_g += used_now(task, grams, pct, sid)
+    s['remaining_g'] = round(remaining_g, 1); save(d)
+    return s['remaining_g']
+
+
+def _cost(s, used):
+    if not s or s.get('price_rub') is None or not s.get('net_g'):
+        return None
+    return round(float(used) * float(s['price_rub']) / float(s['net_g']), 2)
+
+
+def record(task, grams, percent, finished, tray=None, print_id=None):
     seg = segments(task, 100 if finished else (percent or 0))
     if seg is not None:
         try: os.remove(SPLIT)
         except OSError: pass
     if seg and grams is not None:
         d = load(); parts = []
-        print_id = uuid.uuid4().hex
+        print_id = print_id or uuid.uuid4().hex
         ts = datetime.now().isoformat(timespec='seconds')
         for sid, p in seg:
             used = round(grams * p / 100, 1); s = get(d, sid)
+            cost = _cost(s, used)
             row = {'print_id': print_id, 'ts': ts, 'task': task, 'finished': finished,
                    'percent': percent, 'plate_g': grams, 'used_g': used,
-                   'spool': s and s['id'], 'type': s and s['type'], 'color': s and s['color']}
+                   'spool': s and s['id'], 'type': s and s['type'], 'color': s and s['color'],
+                   'cost_rub': cost, 'partial_cost': cost is None}
             with open(USAGE, 'a') as f: f.write(json.dumps(row, ensure_ascii=False) + '\n')
             if s:
                 s['remaining_g'] = round(s['remaining_g'] - used, 1)
-                parts.append(f'~{used} г с {label(s)}, осталось ~{max(s["remaining_g"], 0):.0f} г'
+                price = f', ~{cost:.2f} ₽' if cost is not None else ''
+                parts.append(f'~{used} г с {label(s)}{price}, осталось ~{max(s["remaining_g"], 0):.0f} г'
                              + (' ⚠️ заканчивается' if s['remaining_g'] < LOW_G else ''))
             else:
                 parts.append(f'~{used} г с катушки не из списка')
         save(d)
         return 'ушло ' + '; '.join(parts)
-    return record_one(task, grams, percent, finished, tray)
+    return record_one(task, grams, percent, finished, tray, print_id)
 
 
-def record_one(task, grams, percent, finished, tray=None):
+def record_one(task, grams, percent, finished, tray=None, print_id=None):
     d = load(); s = active(d, tray)
     used = None if grams is None else round(grams if finished else grams * (percent or 0) / 100, 1)
-    row = {'print_id': uuid.uuid4().hex, 'ts': datetime.now().isoformat(timespec='seconds'), 'task': task, 'finished': finished,
+    cost = _cost(s, used) if used is not None else None
+    row = {'print_id': print_id or uuid.uuid4().hex, 'ts': datetime.now().isoformat(timespec='seconds'), 'task': task, 'finished': finished,
            'percent': percent, 'plate_g': grams, 'used_g': used,
-           'spool': s and s['id'], 'type': s and s['type'], 'color': s and s['color']}
+           'spool': s and s['id'], 'type': s and s['type'], 'color': s and s['color'],
+           'cost_rub': cost, 'partial_cost': cost is None}
     with open(USAGE, 'a') as f: f.write(json.dumps(row, ensure_ascii=False) + '\n')
     if used is None:
         return 'расход не посчитан: не нашёл 3mf с весом'
     if not s:
         return f'ушло ~{used} г, но катушка не выбрана (/use N)'
     s['remaining_g'] = round(s['remaining_g'] - used, 1); save(d)
-    txt = f'ушло ~{used} г с катушки {label(s)}, осталось ~{max(s["remaining_g"], 0):.0f} г'
+    price = f', ~{cost:.2f} ₽' if cost is not None else ''
+    txt = f'ушло ~{used} г с катушки {label(s)}{price}, осталось ~{max(s["remaining_g"], 0):.0f} г'
     if s['remaining_g'] < LOW_G: txt += ' ⚠️ заканчивается'
     return txt
 
@@ -195,10 +257,22 @@ def prints(rs):
     for _, group in groupby(rs, key=key):
         parts = list(group)
         item = {k: parts[0][k] for k in ('ts', 'task', 'percent', 'finished')}
+        item['print_id'] = parts[0].get('print_id')
         grams = [r['used_g'] for r in parts if r['used_g'] is not None]
         item['used_g'] = round(sum(grams), 1) if grams else None
+        costs = [r.get('cost_rub') for r in parts if r.get('cost_rub') is not None]
+        item['cost_rub'] = round(sum(costs), 2) if costs else None
+        item['partial_cost'] = any(r.get('partial_cost', 'cost_rub' not in r or r.get('cost_rub') is None)
+                                   for r in parts)
         out.append(item)
     return out
+
+
+def cost_summary(rs):
+    entries = prints(rs)
+    known = round(sum(r['cost_rub'] or 0 for r in entries), 2)
+    missing = sum(1 for r in entries if r.get('partial_cost'))
+    return known, missing
 
 
 def stats_text(days=30):
@@ -211,6 +285,9 @@ def stats_text(days=30):
         by[k] = by.get(k, 0) + (r['used_g'] or 0)
     ok = sum(1 for r in rs if r['finished'])
     lines = [f'За {days} дн.: печатей — {len(rs)} ({ok} до конца, {len(rs) - ok} прервано), ~{tot:.0f} г']
+    rub, missing = cost_summary(raw)
+    if any(r['cost_rub'] is not None for r in rs): lines.append(f'Пластик по известным ценам · {rub:.2f} ₽')
+    if missing: lines.append(f'Без полной цены · {missing}')
     lines += [f'  {k}: {g:.0f} г' for k, g in sorted(by.items(), key=lambda x: -x[1])]
     lines.append('\nПоследние:')
     for r in rs[-5:]:

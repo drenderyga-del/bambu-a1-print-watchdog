@@ -1,8 +1,13 @@
 {
- "ip": "",
- "frame_every_s": 90,
- "keep_frames": 200,
- "ai_every_s": 180,
- "ai_model": "gpt-6-luna",
- "auto_pause": true
+  "ip": "",
+  "frame_every_s": 90,
+  "keep_frames": 200,
+  "ai_every_s": 180,
+  "ai_model": "gpt-6-luna",
+  "auto_pause": true,
+  "ai_review_model": "gpt-6.3-astra",
+  "adaptive_ai": true,
+  "ai_early_s": 90,
+  "ai_stable_s": 360,
+  "history_photos": 100
 }

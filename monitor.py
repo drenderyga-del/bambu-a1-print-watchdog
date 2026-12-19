@@ -1,7 +1,8 @@
 import json, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, threading, time
 from datetime import datetime
 import paho.mqtt.client as mqtt
-import filament, bot_ui
+import filament, bot_ui, inspection, print_history
+from delivery import Delivery
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(HERE, 'config.json')
@@ -66,41 +67,62 @@ def tg_api(method, data, timeout=20):
     return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
 
 
-def telegram(text, photo=None, buttons=None):
+OUTBOX = None
+
+
+def telegram(text, photo=None, buttons=None, *, strict=False):
     import urllib.request, uuid
     try:
         with open(TG_FILE) as f: tg = json.load(f)
     except (OSError, ValueError):
+        if strict: raise
         return
-    if not tg.get('chat_id'): return
+    if not tg.get('chat_id'):
+        if strict: raise RuntimeError('Нет чата Telegram')
+        return
     base = f'https://api.telegram.org/bot{tg["token"]}/'
     try:
         if photo and os.path.exists(photo) and time.time() - os.path.getmtime(photo) > 180:
             text += f'\n(кадр от {datetime.fromtimestamp(os.path.getmtime(photo)):%d.%m %H:%M}, свежий снять не удалось)'
         if photo and os.path.exists(photo):
+            with open(photo, 'rb') as image: jpeg = image.read()
             b = uuid.uuid4().hex
             body = (f'--{b}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{tg["chat_id"]}\r\n'
                     f'--{b}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{text[:1000]}\r\n'
                     + (f'--{b}\r\nContent-Disposition: form-data; name="reply_markup"\r\n\r\n{json.dumps(buttons)}\r\n' if buttons else '')
                     +
                     f'--{b}\r\nContent-Disposition: form-data; name="photo"; filename="frame.jpg"\r\n'
-                    f'Content-Type: image/jpeg\r\n\r\n').encode() + open(photo, 'rb').read() + f'\r\n--{b}--\r\n'.encode()
+                    f'Content-Type: image/jpeg\r\n\r\n').encode() + jpeg + f'\r\n--{b}--\r\n'.encode()
             req = urllib.request.Request(base + 'sendPhoto', body, {'Content-Type': f'multipart/form-data; boundary={b}'})
         else:
             req = urllib.request.Request(base + 'sendMessage', json.dumps({'chat_id': tg['chat_id'], 'text': text, **({'reply_markup': buttons} if buttons else {})}).encode(),
                                          {'Content-Type': 'application/json'})
-        urllib.request.urlopen(req, timeout=20).read()
+        with urllib.request.urlopen(req, timeout=20) as response:
+            if not json.load(response).get('ok'): raise RuntimeError('Telegram не подтвердил доставку')
     except Exception as e:
-        log('Telegram не отправлен:', e)
+        if strict: raise
+        log('Telegram не отправлен:', type(e).__name__)
+
+
+def important(text, photo=None, buttons=None):
+    if OUTBOX:
+        try:
+            return OUTBOX.enqueue(text, photo, buttons)
+        except OSError as e:
+            log('Не удалось сохранить уведомление:', type(e).__name__)
+    threading.Thread(target=telegram, args=(text, photo, buttons), daemon=True).start()
 
 
 def notify(title, text, photo=None, buttons=None):
     log('УВЕДОМЛЕНИЕ:', title, '-', text)
     s = lambda x: x.replace('\\', '\\\\').replace('"', '\\"')
-    subprocess.run(['osascript', '-e',
-                    f'display notification "{s(text)}" with title "{s(title)}" sound name "Submarine"'])
     head = title if title[:1] and not title[:1].isalnum() else f'🖨 {title}'
-    threading.Thread(target=telegram, args=(f'{head}\n{text}', photo, buttons), daemon=True).start()
+    important(f'{head}\n{text}', photo, buttons)
+    try:
+        subprocess.run(['osascript', '-e',
+                        f'display notification "{s(text)}" with title "{s(title)}" sound name "Submarine"'], timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        log('Локальное уведомление недоступно')
 
 
 _HMS = None
@@ -186,7 +208,6 @@ def save_frame(img):
         return stamp
 
 
-AI_EVERY = CFG.get('ai_every_s', 180)
 PROJECTS = os.path.dirname(HERE)
 REF = os.path.join(FRAMES, 'reference.png')
 
@@ -231,7 +252,7 @@ def codex_error(r):
 def ai_check(path, st, ref, ref_desc, ok_frame=None, first=None, effort='low', prev=None):
     out = os.path.join(HERE, f'.verdict_{os.getpid()}_{threading.get_ident()}.json')
     if os.path.exists(out): os.remove(out)
-    prompt = open(os.path.join(HERE, 'prompt.txt')).read()
+    with open(os.path.join(HERE, 'prompt.txt')) as f: prompt = f.read()
     prog = (f"\nПрогресс: {st.get('mc_percent')}%, слой {st.get('layer_num')} из {st.get('total_layer_num')}"
             f" — деталь сейчас примерно на {st.get('layer_num', 0) * 100 // max(st.get('total_layer_num') or 1, 1)}% своей высоты.")
     imgs = ['-i', path]; n = 1
@@ -252,17 +273,19 @@ def ai_check(path, st, ref, ref_desc, ok_frame=None, first=None, effort='low', p
                    f"или на её месте комок/нити — fail. Если деталь на месте и просто стала выше — ok.")
     if first:
         imgs += ['-i', first[0]]; n += 1
-        prompt += (f"\nКартинка №{n} — кадр минуту назад, на нём заподозрили брак: «{first[1]}». Это перепроверка "
-                   f"по свежему кадру (картинка №1): если тот же признак брака на нём есть — fail, "
-                   f"если на свежем кадре всё нормально или признак не подтверждается — ok или unclear.")
+        prompt += inspection.review_prompt(n)
     prompt += prog
-    cmd = ['codex', 'exec', '-m', CFG.get('ai_model', 'gpt-6-luna'), '-c', f'model_reasoning_effort={effort}',
+    model = CFG.get('ai_review_model', inspection.REVIEW_MODEL) if first else CFG.get('ai_model', 'gpt-6-luna')
+    schema = 'review_schema.json' if first else 'verdict_schema.json'
+    cmd = ['codex', 'exec', '-m', model, '-c', f'model_reasoning_effort={effort}',
            '--ephemeral', '--skip-git-repo-check', '--ignore-rules', '-s', 'read-only', '-C', '/tmp',
-           '--output-schema', os.path.join(HERE, 'verdict_schema.json'), '-o', out] + imgs + ['--', prompt]
+           '--output-schema', os.path.join(HERE, schema), '-o', out] + imgs + ['--', prompt]
     r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
-    if not os.path.exists(out): raise RuntimeError(codex_error(r))
-    d = json.load(open(out)); os.remove(out)
-    return d['verdict'], d['reason']
+    try:
+        if r.returncode or not os.path.exists(out): raise RuntimeError(codex_error(r))
+        with open(out) as f: return inspection.decode(json.load(f), bool(first))
+    finally:
+        if os.path.exists(out): os.remove(out)
 
 
 HELP = """Что умею:
@@ -288,12 +311,16 @@ class Watch:
         self.inc = None; self.inc_lock = threading.Lock(); self.ok_hist = []
         for f in os.listdir(FRAMES):
             if f.startswith('ok_'): os.remove(os.path.join(FRAMES, f))
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.control_id = self.previous_control_id = None
         self.report_at = None
         self.pending_until = 0
         self.ai_fails = 0
         self.ai_issue = None
+        self.good_count = 0
+        self.attention = False
+        self.reviewing = False
+        self.last_review_warning = None
         self.own_pause = None
         self.last_ai = 0
         self.job = None
@@ -338,6 +365,10 @@ class Watch:
                 self.previous_control_id = self.control_id if name == old_name or not name else None
                 self.control_id = secrets.token_hex(8)
                 self.pending_until = 0
+            if name != old_name or gs != self.prev_state:
+                self.good_count = 0
+                self.attention = False
+                self.last_review_warning = None
             if name != old_name:
                 self.own_pause = None
             if gs and (gs != self.prev_state or (name and name != old_name and gs in ('RUNNING', 'PREPARE'))):
@@ -352,23 +383,26 @@ class Watch:
                 if gs in ('FAILED', 'FINISH', 'IDLE'): self.own_pause = None
                 if gs in ('PREPARE', 'RUNNING') and name and (not self.job or self.job['task'] != name or self.job['done']):
                     self.last_ai = 0
-                    self.job = job = {'task': name, 'pct': 0, 'done': False, 'grams': None,
+                    self.job = job = {'task': name, 'print_id': secrets.token_hex(16), 'events': [], 'pct': 0, 'done': False, 'grams': None,
                                       'start': datetime.now().isoformat(timespec='seconds')}
-                    def fetch(job=job):
-                        job['grams'] = filament.job_grams(job['task']); log('вес печати:', job['grams'], 'г')
-                        self.save_job()
-                    threading.Thread(target=fetch, daemon=True).start()
+                    self.save_job()
+                    threading.Thread(target=self.fetch_weight, args=(job,), daemon=True).start()
                     if self.ui and self.prev_state is not None:
                         threading.Thread(target=lambda: (time.sleep(20), self.ui.send_card()), daemon=True).start()
                 if (gs in ('FINISH', 'FAILED', 'IDLE') and self.job and not self.job['done']
                         and (self.prev_state is not None or self.job['task'] == name)):
+                    ident = self.job.setdefault('print_id', secrets.token_hex(16))
                     self.job['done'] = True; self.save_job()
                     fin = gs == 'FINISH'
                     txt = filament.record(self.job['task'], self.job['grams'] or filament.plate_grams(self.job['task']),
-                                          100 if fin else self.job['pct'], fin, st.get('vt_tray'))
+                                          100 if fin else self.job['pct'], fin, st.get('vt_tray'), print_id=ident)
+                    try: print_history.finish(HERE, self.job, gs)
+                    except (OSError, ValueError) as e: log('Не удалось сохранить сведения о печати:', type(e).__name__)
                     log('филамент:', txt)
                     if gs in ('FINISH', 'FAILED') and self.prev_state is not None: self.incident(extra=f'🧵 {txt}')
-                    else: threading.Thread(target=telegram, args=(f'🧵 {self.job["task"]}: {txt}',), daemon=True).start()
+                    else: important(f'🧵 {self.job["task"]}: {txt}')
+                if gs == 'PAUSE':
+                    self.event('Автопауза · ' + self.own_pause[2] if mine else 'Пауза принтера')
                 if self.prev_state is not None and gs in ('PAUSE', 'FAILED', 'FINISH') and not mine:
                     self.incident(state=gs)
                 log('состояние', self.prev_state, '->', gs)
@@ -448,10 +482,14 @@ class Watch:
                frame, bot_ui.pause_keyboard(paused_id) if ok else None)
 
     def incident(self, line=None, state=None, extra=None):
+        if line: self.event(line)
         with self.inc_lock:
             if not self.inc: self.inc = {'lines': [], 'state': None, 'timer': None}
             if line and line not in self.inc['lines']: self.inc['lines'].append(line)
-            if state: self.inc['state'] = state
+            if state:
+                self.inc['state'] = state
+                self.inc['snapshot'] = dict(self.state)
+                if state in ('FINISH', 'FAILED'): self.inc['print_id'] = (self.job or {}).get('print_id')
             if extra: self.inc['extra'] = extra
             if state or 'control_id' not in self.inc: self.inc['control_id'] = self.control_id
             if self.inc['timer']: self.inc['timer'].cancel()
@@ -462,7 +500,8 @@ class Watch:
         with self.inc_lock:
             inc, self.inc = self.inc, None
         if not inc: return
-        st = self.state; gs = inc['state'] or st.get('gcode_state')
+        st = inc.get('snapshot', self.state); gs = inc['state'] or st.get('gcode_state')
+        if inc['state'] == 'PAUSE' and inc['control_id'] != self.control_id: return
         name = st.get('subtask_name') or ''; pct = st.get('mc_percent') or 0
         head = {'PAUSE': '⏸ Принтер на паузе', 'FAILED': '⛔️ Печать остановлена',
                 'FINISH': '✅ Печать готова'}.get(inc['state'] or '', '⚠️ Принтер сообщает о проблеме')
@@ -484,12 +523,16 @@ class Watch:
         if codes: body += f'\n\nкод {", ".join(codes)}'
         kb = bot_ui.pause_keyboard(inc['control_id']) if gs == 'PAUSE' and inc['control_id'] else None
         photo = None
-        if gs in ('RUNNING', 'PAUSE', 'PREPARE', 'FINISH', 'FAILED'):
+        if gs in ('RUNNING', 'PAUSE', 'PREPARE', 'FINISH', 'FAILED') and inc['control_id'] == self.control_id:
             try:
                 photo = save_frame(grab_frame(self.ip, self.code))
+                if inc['control_id'] != self.control_id: photo = None
             except Exception as e:
                 log('свежий кадр для уведомления не получен:', e)
                 body += '\n\nСвежий кадр получить не удалось.'
+        if photo and inc.get('print_id'):
+            try: print_history.save_photo(HERE, inc['print_id'], photo, int(CFG.get('history_photos', 100)))
+            except (OSError, ValueError) as e: log('Не удалось сохранить фото истории:', type(e).__name__)
         notify(head, body, photo, kb)
 
     def notify_fresh(self, title, text, buttons=None):
@@ -502,10 +545,58 @@ class Watch:
         threading.Thread(target=go, daemon=True).start()
 
     def save_job(self):
-        try:
-            with open(JOB_FILE, 'w') as f: json.dump(self.job, f, ensure_ascii=False)
-        except (OSError, TypeError):
-            pass
+        with self.lock:
+            try:
+                with open(JOB_FILE + '.tmp', 'w') as f: json.dump(self.job, f, ensure_ascii=False)
+                os.replace(JOB_FILE + '.tmp', JOB_FILE)
+            except (OSError, TypeError) as e:
+                log('Запись задания не удалась:', type(e).__name__)
+
+    def fetch_weight(self, job):
+        grams = filament.job_grams(job['task'])
+        with self.lock:
+            if self.job is not job or job['done']: return
+            job['grams'] = grams
+            self.save_job()
+        log('вес печати:', grams, 'г')
+        self.check_supply()
+
+    def event(self, text):
+        with self.lock:
+            if not self.job or self.job['done']: return
+            events = self.job.setdefault('events', [])
+            events.append(f'{datetime.now():%H:%M} · {text[:240]}')
+            del events[:-30]
+            self.save_job()
+
+    def supply(self):
+        with self.lock:
+            st, job = self.state, self.job
+            if (not job or job['done'] or not job.get('grams') or job['task'] != st.get('subtask_name')
+                    or st.get('gcode_state') not in ('PREPARE', 'PAUSE', 'RUNNING')): return None
+            sp = filament.active(filament.load(), st.get('vt_tray'))
+            if not sp: return None
+            pct = job.get('pct') or 0
+            estimate = filament.forecast(sp, job['task'], job['grams'], pct, st.get('mc_remaining_time'))
+            return dict(estimate, spool=sp)
+
+    def check_supply(self):
+        with self.lock:
+            est = self.supply()
+            if not est: return
+            sp = est['spool']
+            if not est['deficit_g']:
+                if self.job.pop('warned_spool', None) is not None: self.save_job()
+                return
+            if self.job.get('warned_spool') == sp['id']: return
+            self.job['warned_spool'] = sp['id']
+            text = (f"{sp.get('name') or sp['type']} · осталось ~{est['left_g']:.0f} г, "
+                    f"до конца нужно ~{est['need_g']:.0f} г. Не хватит ~{est['deficit_g']:.0f} г.")
+            if est['minutes_to_empty'] is not None and self.state.get('gcode_state') == 'RUNNING':
+                text += f"\nПри текущем темпе пластик закончится примерно через {round(est['minutes_to_empty'])} мин."
+            self.event(text)
+        notify('🧵 Приготовьте следующую катушку', text, None,
+               {'inline_keyboard': [[bot_ui.btn('Мои катушки', 'spools+')]]})
 
     def can_restart(self):
         f = os.path.join(HERE, '.last_restart')
@@ -603,13 +694,16 @@ class Watch:
             if low.startswith('/left'):
                 if len(args) < 2 or not re.fullmatch(r'\d+(\.\d+)?', args[1]):
                     return telegram('Формат: /left 2 430 — у катушки #2 осталось 430 г')
-                sp['remaining_g'] = float(args[1])
+                task, pct = self.ui.printing() if self.ui else (None, None)
+                filament.weigh(sp['id'], float(args[1]), task, pct, (self.job or {}).get('grams'))
+                self.check_supply()
+                return telegram(filament.spools_text(tray))
             elif low.startswith('/use'):
                 filament.switch(d, sp['id'], *(self.ui.printing() if self.ui else (None, None)))
             else:
                 d['spools'].remove(sp)
                 if d.get('active') == sp['id']: d['active'] = None
-            filament.save(d); return telegram(filament.spools_text(tray))
+            filament.save(d); self.check_supply(); return telegram(filament.spools_text(tray))
         telegram('🤔 думаю…')
         return telegram(self.ask_codex(t))
 
@@ -683,6 +777,18 @@ class Watch:
         note = 'Автопауза включена.' if CFG.get('auto_pause', True) else 'Автопауза выключена в настройках.'
         notify('✅ Кадры снова проверяются', note)
 
+    def check_interval(self):
+        return inspection.interval(CFG, self.state, self.good_count, self.attention)
+
+    def review_warning(self, control_id, frame, reason):
+        if control_id != self.control_id: return
+        self.attention = True
+        self.event('Нужен осмотр. ' + reason)
+        now = time.monotonic()
+        if self.last_review_warning is not None and now - self.last_review_warning < 600: return
+        self.last_review_warning = now
+        notify('🔎 Проверьте печать', f'{reason}\nПечать продолжается. Для паузы откройте /status.', frame)
+
     def check_frame(self, current, control_id, sub, start, ref, ref_desc):
         self.last_ai = time.time()
         try:
@@ -703,6 +809,8 @@ class Watch:
             prev = (old[-1][1], int((time.time() - old[-1][0]) // 60)) if old else None
             v, r = ai_check(current, dict(self.state), ref, ref_desc, okf, prev=prev)
             if control_id != self.control_id: return
+            self.good_count = self.good_count + 1 if v == 'ok' else 0
+            self.attention = v != 'ok'
             if v == 'ok':
                 okp = os.path.join(FRAMES, f'ok_{int(time.time())}.jpg')
                 shutil.copyfile(current, okp)
@@ -720,28 +828,54 @@ class Watch:
             elif self.state.get('gcode_state') == 'RUNNING':
                 first = os.path.join(FRAMES, 'suspect_first.jpg')
                 shutil.copyfile(current, first)
+                self.reviewing = True
                 time.sleep(45)
                 if control_id != self.control_id: return
                 try:
                     second = save_frame(grab_frame(self.ip, self.code))
                 except Exception as e:
                     log('кадр для перепроверки не получен:', e)
+                    self.review_warning(control_id, first, 'Есть подозрение на брак. Камера не дала второй кадр.')
                     self.last_ai = 0
                     return
                 if control_id != self.control_id: return
-                v2, r2 = ai_check(second, dict(self.state), ref, ref_desc, okf, (first, r), 'medium', prev)
+                model = CFG.get('ai_review_model', inspection.REVIEW_MODEL)
+                try:
+                    v2, r2 = ai_check(second, dict(self.state), ref, ref_desc, okf, (first,), 'medium', prev)
+                except Exception as e:
+                    if control_id != self.control_id: return
+                    log('недоступна вторая модель', model, type(e).__name__)
+                    self.review_warning(control_id, second, f'Есть подозрение на брак. Модель {model} не ответила.')
+                    return
                 if control_id != self.control_id: return
                 self.ai_success()
-                log('Codex, перепроверка:', v2, '-', r2)
+                self.attention = v2 != 'ok'
+                self.event(f'Перепроверка · {model} · {v2} · {r2}')
+                log('Codex, перепроверка:', model, v2, '-', r2)
                 with open(os.path.join(HERE, 'verdicts.log'), 'a') as out:
-                    out.write(f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v2}\tперепроверка: {r2}\n')
+                    out.write(f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v2}\t{model} · {r2}\n')
                 if v2 == 'fail' and self.state.get('gcode_state') == 'RUNNING':
                     self.pause(v2, r2, control_id, second)
+                elif v2 in ('suspect', 'unclear'):
+                    self.review_warning(control_id, second, r2)
         except Exception as e:
             log('проверка кадра не удалась:', e)
-            if control_id == self.control_id: self.ai_failure(e)
+            if control_id == self.control_id:
+                self.good_count = 0
+                self.attention = False
+                self.ai_failure(e)
+        finally:
+            self.reviewing = False
 
     def run(self):
+        global OUTBOX
+        if os.path.exists(TG_FILE):
+            try:
+                OUTBOX = Delivery(os.path.join(HERE, '.outbox'),
+                                  lambda *args: telegram(*args, strict=True), log)
+                OUTBOX.start()
+            except OSError as e:
+                log('Очередь недоступна:', type(e).__name__)
         c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
         c.username_pw_set('bblp', self.code)
         c.tls_set(cert_reqs=ssl.CERT_NONE); c.tls_insecure_set(True)
@@ -755,6 +889,7 @@ class Watch:
             os.remove(restarted_flag); log('перезапущен после потери связи')
         fails = 0; ref_for = None; ref = None; ref_desc = ''
         while True:
+            cycle = time.monotonic()
             if c.is_connected():
                 lost_since = None
             else:
@@ -776,6 +911,7 @@ class Watch:
                 running = self.state.get('gcode_state') == 'RUNNING' and bool(control_id)
                 sub = self.state.get('subtask_name')
                 start = (self.job or {}).get('start')
+            self.check_supply()
             if running and (sub, start) != ref_for:
                 ref_for = (sub, start)
                 ref, ref_desc = find_reference(sub) if sub else (None, '')
@@ -791,11 +927,11 @@ class Watch:
                         open(restarted_flag, 'w').close()
                         restart()
                     if fails == 5 and running: notify('📷 Камера не отвечает', 'Кадры не проверяются, автопаузы нет. Сторож пробует переподключиться.')
-                if running and control_id == self.control_id and fails == 0 and time.time() - self.last_ai >= AI_EVERY:
+                if running and control_id == self.control_id and fails == 0 and time.time() - self.last_ai >= self.check_interval():
                     self.check_frame(current, control_id, sub, start, ref, ref_desc)
             if '--once' in sys.argv:
                 time.sleep(3); break
-            time.sleep(FRAME_EVERY)
+            time.sleep(max(5, FRAME_EVERY - (time.monotonic() - cycle)))
         c.loop_stop()
 
 

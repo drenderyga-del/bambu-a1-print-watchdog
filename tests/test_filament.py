@@ -69,6 +69,31 @@ class FilamentTests(unittest.TestCase):
         filament.record('job', 100, 20, False)
         self.assertFalse(os.path.exists(filament.SPLIT))
 
+    def test_price_cost_summary_and_partial_price(self):
+        filament.set_price(1, 200, 1000)
+        with open(filament.SPLIT, 'w') as f:
+            json.dump({'task': 'priced', 'seg': [[1, 0, None], [2, 50, None]]}, f)
+        filament.record('priced', 100, 100, True)
+        entries = filament.prints(filament.rows())
+        self.assertEqual(entries[-1]['cost_rub'], 10.0)
+        self.assertTrue(entries[-1]['partial_cost'])
+        self.assertEqual(filament.cost_summary(filament.rows()), (10.0, 1))
+
+    def test_forecast_and_live_left_only_charge_active_spool(self):
+        d = filament.load(); d['active'] = 1; filament.save(d)
+        spools = filament.load()['spools']
+        self.assertEqual(filament.live_left(spools[0], 'live', 100, 25), 475.0)
+        self.assertEqual(filament.live_left(spools[1], 'live', 100, 25), 500.0)
+        self.assertEqual(filament.forecast(spools[0], 'live', 100, 25, 30),
+                         {'left_g': 475.0, 'need_g': 75.0, 'deficit_g': 0.0, 'minutes_to_empty': 190.0})
+
+    def test_weigh_mid_print_does_not_double_count(self):
+        d = filament.load(); d['active'] = 1; filament.save(d)
+        filament.weigh(1, 450, task='live', pct=25, grams=100)
+        spool = filament.get(filament.load(), 1)
+        self.assertEqual(spool['remaining_g'], 475.0)
+        self.assertEqual(filament.live_left(spool, 'live', 100, 25), 450.0)
+
 
 if __name__ == '__main__':
     unittest.main()

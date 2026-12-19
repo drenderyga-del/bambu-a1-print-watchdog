@@ -1,0 +1,13 @@
+{
+  "type":"object",
+  "additionalProperties":false,
+  "required":["seen","earlier","defect","same_defect_visible_in_both","verdict","reason"],
+  "properties":{
+    "seen":{"type":"string"},
+    "earlier":{"type":"string"},
+    "defect":{"type":"string","enum":["none","spaghetti","detached","nozzle_blob"]},
+    "same_defect_visible_in_both":{"type":"boolean"},
+    "verdict":{"type":"string","enum":["ok","suspect","fail","unclear"]},
+    "reason":{"type":"string"}
+  }
+}

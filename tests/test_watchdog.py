@@ -221,7 +221,8 @@ class WatchdogTests(unittest.TestCase):
     def test_unconfirmed_failure_does_not_pause(self):
         self.check_frame([('fail', 'first'), ('unclear', 'second')])
         self.w.client.publish.assert_not_called()
-        self.notify.assert_not_called()
+        self.notify.assert_called_once()
+        self.assertIn('продолжается', self.notify.call_args.args[1])
 
     def test_failed_publish_warns_without_offering_resume(self):
         self.w.client.publish.return_value.rc = monitor.mqtt.MQTT_ERR_NO_CONN
@@ -286,3 +287,79 @@ class WatchdogTests(unittest.TestCase):
         ai = self.check_frame([('suspect', 'first')])
         ai.assert_called_once()
         self.w.client.publish.assert_not_called()
+
+    def test_review_uses_astra_without_first_models_diagnosis(self):
+        def run(cmd, **kwargs):
+            self.assertEqual(cmd[cmd.index('-m') + 1], 'gpt-6.3-astra')
+            self.assertNotIn('false lead', cmd[-1])
+            self.assertTrue(cmd[cmd.index('--output-schema') + 1].endswith('review_schema.json'))
+            Path(cmd[cmd.index('-o') + 1]).write_text(json.dumps(
+                dict(verdict='fail', reason='нити', defect='spaghetti', seen='a', earlier='b',
+                     same_defect_visible_in_both=False)))
+            return SimpleNamespace(returncode=0)
+        (self.root / 'prompt.txt').write_text('prompt')
+        self.mocked(monitor.subprocess, 'run', side_effect=run)
+        verdict, _ = monitor.ai_check('latest', {}, None, '', first=('first', 'false lead'), effort='medium')
+        self.assertEqual(verdict, 'suspect')
+
+    def test_review_error_and_rejection_leave_printer_running(self):
+        self.check_frame([('fail', 'first'), TimeoutError()])
+        self.w.client.publish.assert_not_called()
+        self.assertIn('не ответила', self.notify.call_args.args[1])
+        self.check_frame([('fail', 'first'), ('ok', 'чисто')])
+        self.w.client.publish.assert_not_called()
+        self.notify.assert_called_once()
+
+    def test_confirmed_defect_requires_both_frames(self):
+        result = {'seen': 'видно', 'earlier': 'видно', 'same_defect_visible_in_both': True,
+                  'defect': 'detached', 'verdict': 'fail', 'reason': 'оторвалась'}
+        self.assertEqual(monitor.inspection.decode(result, True)[0], 'fail')
+        for bad in ({'defect': 'none'}, {'seen': ''}, {'same_defect_visible_in_both': 'true'}):
+            self.assertNotEqual(monitor.inspection.decode({**result, **bad}, True)[0], 'fail')
+
+    def test_adaptive_schedule(self):
+        self.report(layer_num=3, mc_remaining_time=60)
+        self.assertEqual(self.w.check_interval(), 90)
+        self.report(layer_num=20)
+        self.assertEqual(self.w.check_interval(), 180)
+        self.w.good_count = 3
+        self.assertEqual(self.w.check_interval(), 360)
+        self.report(mc_remaining_time=10)
+        self.assertEqual(self.w.check_interval(), 180)
+        self.w.attention = True
+        self.assertEqual(self.w.check_interval(), 90)
+        monitor.CFG.update(adaptive_ai=False, ai_every_s=240)
+        self.assertEqual(self.w.check_interval(), 240)
+
+    def test_shortage_warns_once_and_resets_after_fix(self):
+        sid = filament.add('PLA', 'AAAAAA', 50, 'Test')
+        self.report(mc_remaining_time=60)
+        self.w.check_supply()
+        self.w.check_supply()
+        self.notify.assert_called_once()
+        self.assertIn('50 г', self.notify.call_args.args[1])
+        self.assertIn('20 мин', self.notify.call_args.args[1])
+        filament.weigh(sid, 250)
+        self.w.check_supply()
+        self.assertNotIn('warned_spool', self.w.job)
+
+    def test_history_records_events_usage_and_exact_finish_photo(self):
+        self.w.event('Изменение')
+        self.report(gcode_state='FINISH')
+        print_id = filament.prints(filament.rows())[0]['print_id']
+        frame = self.root / 'camera.jpg'
+        frame.write_bytes(b'frame')
+        self.mocked(monitor, 'save_frame', return_value=str(frame))
+        self.w.inc = {'state': 'FINISH', 'control_id': self.w.control_id, 'lines': [], 'print_id': print_id}
+        self.w.flush_incident()
+        item = monitor.print_history.details(self.root, print_id)
+        self.assertEqual(item['task'], 'box')
+        self.assertIn('Изменение', item['events'][0])
+        self.assertEqual(Path(item['photo']).read_bytes(), b'frame')
+        self.assertEqual(monitor.print_history.details(self.root, '../other'), {})
+
+    def test_important_notification_queues_photo_and_buttons(self):
+        outbox = self.mocked(monitor, 'OUTBOX', Mock())
+        self.mocked(monitor.subprocess, 'run', side_effect=OSError())
+        monitor.important('hello', 'frame', {'inline_keyboard': []})
+        outbox.enqueue.assert_called_once_with('hello', 'frame', {'inline_keyboard': []})

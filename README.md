@@ -49,6 +49,27 @@ The Telegram chat also holds a pinned card with the live print status and keeps 
 The watchdog **does not start** prints and leaves them alone unless something is wrong: the only thing it does
 on its own is pause on a failure. Resume or stop with the Telegram buttons.
 
+### Independent review and alerts
+
+Luna screens each scheduled frame. When it reports `suspect` or `fail`, the watchdog waits 45 seconds,
+takes a fresh photo and gives **GPT-6.3 Astra** both frames. The review does not include Luna's diagnosis.
+Auto-pause requires the reviewer to identify the same visible detachment, spaghetti or nozzle blob in both
+images. If the review fails or remains uncertain, the printer keeps running and the bot asks you to check.
+It never issues a resume or stop command on its own. Set a different image-capable reviewer in the config
+if your account lacks access. Each review consumes additional model usage.
+
+With the defaults, the first five layers and uncertain results get checks every 90 seconds. The normal
+interval is 180 seconds. After three clear checks, prints with at least 30 minutes left can go to 360 seconds.
+Checks run on frame capture cycles. Network and model latency may increase these times.
+
+Important alerts and their photos are queued locally in `.outbox/` until delivered. Temporary errors
+are retried up to 12 attempts or 24 hours. An ambiguous timeout can cause a duplicate. Keep this directory
+private. Clear it before changing the bot's destination chat. Telegram commands are never queued.
+
+If remaining material is insufficient, the bot estimates the shortfall from print progress and the sliced
+weight. The estimate assumes roughly uniform extrusion. New job details and up to 100 final photos are
+stored locally in `history/`. Existing usage is preserved. Unknown prices are excluded from cost totals.
+
 ## Requirements
 
 - **Bambu Lab A1** (other Bambu models will likely work too, but this is untested).
@@ -183,6 +204,10 @@ After a Mac restart, start the watchdog again. The Mac must not sleep during a p
 | `ip` | printer IP (empty: search the network) | — |
 | `frame_every_s` | how often to grab a frame, seconds | 90 |
 | `ai_every_s` | how often to check a frame with the AI, seconds | 180 |
+| `ai_review_model` | independent reviewer after a suspected fault | `gpt-6.3-astra` |
+| `adaptive_ai` | adjust checks to print progress | `true` |
+| `ai_early_s`, `ai_stable_s` | first layers or uncertain frames, stable long prints (seconds) | 90, 360 |
+| `history_photos` | final photos kept locally (0 disables new photos) | 100 |
 | `ai_model` | Codex model | — |
 | `auto_pause` | `false`: only send a warning, never pause | `true` |
 | `keep_frames` | how many frames to keep in `frames/` | 200 |
