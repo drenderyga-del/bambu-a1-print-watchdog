@@ -4,7 +4,7 @@ import paho.mqtt.client as mqtt
 
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 from monitor import creds, find_ip
-import filament, spool_choice
+import filament, spool_choice, preflight, spool_profiles
 
 
 def plates(path):
@@ -131,10 +131,17 @@ def main():
     c = mqtt_client(ip, sn, code, st)
     spool = st.get('vt_tray', {})
     print(f"Принтер: {st.get('gcode_state')}, настройка External: {spool.get('tray_type')} #{(spool.get('tray_color') or '')[:6]}")
-    selected = filament.active(filament.load())
+    db = filament.load()
+    selected = filament.active(db)
     print('Учёт расхода:', spool_choice.describe(selected) if selected else 'катушка не выбрана')
+    if selected: print('Профиль для следующей нарезки:', spool_profiles.describe(selected).splitlines()[0])
     for p in pl:
         print(f"  стол {p['plate']}: «{p['name']}» — {p['time_min']} мин, {p['weight_g']} г, {p['filament']}")
+        print('    ' + preflight.describe(p, selected))
+        tray = spool_choice.plate_tray(p)
+        if tray and selected not in spool_choice.candidates(db, tray):
+            print('    Цвет или материал файла отличается от выбора для учёта.' if selected else '    Катушка не выбрана.')
+            if spool_choice.candidates(db, tray): print('    По файлу · ' + spool_choice.suggestion(db, tray))
     if a.cmd == 'info' or not pl:
         if not pl: print('В файле нет нарезанных столов (plate_N.gcode).')
         c.loop_stop(); return

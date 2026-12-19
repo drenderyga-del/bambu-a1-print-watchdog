@@ -193,10 +193,37 @@ The external holder does not identify the physical spool. The slicer colour and 
 setting can differ. The bot remembers External when you make a selection. If that setting changes
 and conflicts with the selected spool at the start of a print, the bot asks once. Unconfirmed usage
 is recorded without debiting a spool. If you swap spools without changing External, tell the bot.
-These commands update local accounting only. Printer settings, slicer profiles and calibrations stay unchanged.
+The bot suggests matching IDs based on External material and colour. If the printer has no such
+data and no spool is selected, a single filament on the local 3MF plate can provide a hint.
+Selection sends no commands to the printer and leaves previously sliced files unchanged.
 
 Run `python3 spool_choice.py` to see the selection. Use `python3 spool_choice.py --check "печатаем Purple"`
 to preview a match. Omit `--check` to save it while the printer is idle and telemetry is up to date.
+
+### Stock, cost and archive
+
+- `/estimate 125` checks the selected spool for a 125 g print. Use `/estimate 125 2` for spool #2.
+  This is a preview. `print_job.py info` checks each sliced plate and flags differences.
+- `/price 2 990 750` records 990 RUB for 750 g net on spool #2. Omitting the mass means 1 kg.
+  Past usage is preserved and costs are shown only for known prices.
+- `/empty 2` or entering a measured weight of 0 g archives spool #2. During a print the move waits
+  for the final usage record, including spool changes. An estimated zero or negative balance prompts
+  a check. `/archive` lists finished spools. `/restore 2 430` returns #2 with 430 g and the original
+  settings, leaving the current selection unchanged.
+
+### Slicing profiles
+
+`/profile 2` shows the preset and `/profile 2 silk` selects Generic PLA Silk for the A1.
+PLA presets include `basic`, `matte`, `silk`, `generic` and a locally provisioned `custom` profile.
+Use `/flow 2 0.98` to save a measured flow ratio or `/flow 2 reset` to use the profile default.
+`/k 2 0.02` records a measured K for reference only. These values are examples. Changing the base
+preset clears individual calibration overrides.
+
+For an external slicing script, call `spool_profiles.settings(sp, calibrated_path, custom_dir)`
+with the selected spool, a calibrated Basic JSON path and the local presets directory.
+It returns the installed A1 parent name and overrides to apply to the flattened parent.
+For custom presets, set the spool's `profile` to `custom` and `preset` to the JSON filename stem
+in `../filaments/`. The bot does not edit Bambu Studio settings.
 
 ### Starting prints from the terminal (optional)
 
@@ -270,6 +297,7 @@ The tests use temporary files and simulate the printer, Telegram and Codex.
 | `inspection.py`, `review_schema.json` | check intervals and auto-pause conditions |
 | `delivery.py`, `print_history.py` | notification queue and job archive |
 | `filament.py` | spool and usage tracking |
+| `spool_choice.py`, `spool_profiles.py`, `preflight.py` | selection, profiles, stock and cost previews |
 | `run.sh` | keeps the watchdog running and restarts it |
 | `print_job.py` | sending and starting prints over the network |
 | `tg_setup.py` | connecting the Telegram bot |

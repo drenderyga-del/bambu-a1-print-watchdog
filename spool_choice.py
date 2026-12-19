@@ -6,6 +6,8 @@ from datetime import datetime
 from pathlib import Path
 
 import filament
+import preflight
+import spool_profiles
 from bot_ui import ALIASES, COLORS
 
 
@@ -82,6 +84,107 @@ def describe(sp, left=None):
     grams = sp['remaining_g'] if left is None else left
     weight = f'~{grams:g} г' if grams > 0 else 'остаток нужно взвесить'
     return f'№{sp["id"]} · {sp.get("name") or sp["type"]} · {weight}'
+
+
+def candidates(db, tray):
+    """Rank exact swatches first. A palette name can rescue a stale swatch."""
+    current = filament.external(tray)
+    if not current: return []
+    material, code = current
+    named = matches(db, [PALETTE[code]]) if code in PALETTE else []
+    exact = [s for s in db['spools'] if filament.norm_color(s.get('slicer_color') or s['color']) == code]
+    result = []
+    for sp in exact + named:
+        if sp in result or sp['type'].upper().split()[:1] != material.split()[:1]: continue
+        colors = {canonical(t) for t in words(sp.get('name') or '')} & set(PALETTE.values())
+        if code in PALETTE and colors and PALETTE[code] not in colors: continue
+        result.append(sp)
+    return result
+
+
+def suggestion(db, tray):
+    options = candidates(db, tray)
+    if not options: return 'Укажите цвет или название, например «печатаем фиолетовым», или откройте /spools.'
+    lines = ['Подходят несколько катушек.'] if len(options) > 1 else ['Возможное совпадение']
+    lines.extend(describe(sp) for sp in options[:6])
+    lines.append(f'Для подтверждения напишите «печатаем №{options[0]["id"]}»' +
+                 (' или укажите другой номер.' if len(options) > 1 else '.'))
+    return '\n'.join(lines)
+
+
+def plate_tray(plate):
+    # Multi-filament files cannot identify a single external spool.
+    m = re.fullmatch(r'([^,#]+?)\s+#?([0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)', plate.get('filament') or '')
+    return {'tray_type': m[1], 'tray_color': m[2]} if m else None
+
+
+FORMATS = {'/empty': '/empty 2', '/restore': '/restore 2 430', '/archive': '/archive',
+           '/price': '/price 2 1490 [1000]', '/estimate': '/estimate 125 [2]',
+           '/profile': '/profile 2 [basic|matte|silk|generic|custom]',
+           '/flow': '/flow 2 0,98 или /flow 2 reset', '/k': '/k 2 0,02 или /k 2 reset'}
+
+
+def inventory_command(text, state, job):
+    """Handle inventory-only commands under the watch lock, without printer I/O."""
+    parts = text.lower().split()
+    cmd = parts[0].split('@')[0] if parts else ''
+    if cmd not in FORMATS: return None
+    args = [v.replace(',', '.') for v in parts[1:]]
+    usage = 'Формат команды ' + FORMATS[cmd]
+    # Reject exponents, infinities, negative weights and accidental command suffixes.
+    for index, arg in enumerate(args):
+        if index == 1 and (cmd == '/profile' or (cmd in ('/flow', '/k') and arg == 'reset')): continue
+        if not re.fullmatch(r'\d{1,9}(?:\.\d{1,8})?', arg): return usage
+    db = filament.load()
+    try:
+        if cmd == '/archive':
+            if args: return usage
+            rows = [f'№{s["id"]} · {s.get("name") or s["type"]} · {s["archived_at"][:10]}'
+                    for s in reversed(db.get('archive', []))]
+            if not rows: return 'Архив пуст.'
+            return 'Закончились\n' + '\n'.join(rows[:40]) + '\nВернуть после взвешивания — /restore НОМЕР ГРАММЫ.'
+        if cmd == '/estimate':
+            if len(args) not in (1, 2) or float(args[0]) <= 0: return usage
+            sp = filament.get(db, args[1]) if len(args) == 2 else filament.active(db)
+            if not sp: return 'Выберите катушку в /spools.'
+            if job and not job.get('done'):
+                sp = dict(sp, remaining_g=filament.live_left(sp, job['task'], job.get('grams'), job.get('pct')))
+            return describe(sp) + '\n' + preflight.describe({'weight_g': args[0]}, sp)
+        if not args or not args[0].isdigit(): return usage
+        if cmd == '/restore':
+            if len(args) != 2: return usage
+            sp = filament.restore(db, args[0], float(args[1]))
+            filament.save(db)
+            return 'Возвращена ' + describe(sp) + '. Выбор на принтере сохранён.'
+        sp = filament.get(db, args[0])
+        if not sp: return 'Катушка не найдена. Проверьте /spools или /archive.'
+        sid = sp['id']
+        if cmd == '/empty':
+            if len(args) != 1: return usage
+            if (job and not job.get('done')) or state.get('gcode_state') in ('PREPARE', 'RUNNING', 'PAUSE'):
+                if not job or job.get('done') or not job.get('task'):
+                    return 'Жду данные о печати, повторите через несколько секунд.'
+                sp['empty_after'] = job['task']
+                msg = f'№{sid} уйдёт в архив после списания за текущую печать.'
+            else:
+                filament.archive(db, sid)
+                msg = f'№{sid} в архиве. История сохранена.'
+            filament.save(db)
+            return msg
+        if cmd == '/price':
+            if len(args) not in (2, 3): return usage
+            sp = filament.set_price(sid, args[1], args[2] if len(args) == 3 else 1000)
+            return f'№{sid} · {sp["price_rub"]:g} ₽ за {sp["net_g"]:g} г. Проверить расход — /estimate 100 {sid}.'
+        if cmd == '/profile' and len(args) == 1: return spool_profiles.describe(sp)
+        if len(args) != 2: return usage
+        if cmd == '/profile':
+            spool_profiles.bind(sp, args[1])
+        else:
+            spool_profiles.calibration(sp, 'flow_ratio' if cmd == '/flow' else 'flow_k', args[1])
+        filament.save(db)
+        return spool_profiles.describe(sp)
+    except ValueError as exc:
+        return str(exc)
 
 
 def choose(request, state, job, *, preview=False):

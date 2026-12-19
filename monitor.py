@@ -296,6 +296,9 @@ HELP = """Что умею:
 /add PLA 68724D 750 Зелёная — добавить катушку (тип, цвет HEX, осталось г, название)
 /left 2 430 — у катушки #2 осталось 430 г (после взвешивания)
 /use 2 — на принтер поставлена катушка #2
+/empty 2 — катушка закончилась · /archive — архив · /restore 2 430 — вернуть
+/price 2 1490 1000 — цена и масса · /estimate 125 — расчёт на 125 г
+/profile 2 — профиль · /flow 2 0,98 — Flow Ratio · /k 2 0,02 — запись K для справки
 /del 2 — убрать катушку
 Остальное — пиши обычным текстом, отвечу через Codex."""
 
@@ -561,8 +564,8 @@ class Watch:
         if not job or job['done'] or not job.get('check_external'): return
         tray = self.state.get('vt_tray')
         if not filament.external(tray): return
-        # A cached tray may still belong to the previous print. Check the
-        # first fresh report too, unless the operator has already been asked.
+        # The tray may only be reported on changes. Recheck a cached
+        # match with the first fresh report unless already awaiting a reply.
         try:
             warning = filament.check_default(tray)
         except OSError as e:
@@ -572,14 +575,26 @@ class Watch:
             job.pop('check_external', None)
             self.save_job()
         if warning:
+            warning += '\n' + spool_choice.suggestion(filament.load(), tray)
             self.event(warning)
             important('🧵 ' + warning)
 
     def fetch_weight(self, job):
-        grams = filament.job_grams(job['task'])
+        plate = filament.plate_info(job['task']) or {}
+        grams = filament.job_grams(job['task'], plate)
         with self.lock:
             if self.job is not job or job['done']: return
             job['grams'] = grams
+            if job.get('check_external'):
+                db = filament.load()
+                if db['spools'] and not filament.active(db):
+                    tray = spool_choice.plate_tray(plate)
+                    message = 'Какая катушка установлена? До выбора расход останется без привязки.'
+                    if tray: message += ' Подсказка по файлу печати.'
+                    message += '\n' + spool_choice.suggestion(db, tray)
+                    job.pop('check_external', None)
+                    self.event(message)
+                    important('🧵 ' + message)
             self.save_job()
         log('вес печати:', grams, 'г')
         self.check_supply()
@@ -693,6 +708,12 @@ class Watch:
 
     def handle_text(self, text):
         if self.ui and self.ui.on_text(text): return
+        with self.lock:
+            reply = spool_choice.inventory_command(text, self.state, self.job)
+        if reply is not None:
+            telegram(reply)
+            if self.ui: self.ui.refresh_card()
+            return
         request = spool_choice.parse(text)
         if request:
             with self.lock:
@@ -725,17 +746,24 @@ class Watch:
                 return telegram('Формат: /add PLA 68724D 750 Зелёная\n(тип, цвет HEX, сколько грамм осталось, название)')
             sid = filament.add(args[0], args[1], float(args[2]), ' '.join(args[3:]))
             return telegram(f'Добавлена катушка #{sid}\n\n' + filament.spools_text(tray))
-        if low.startswith('/left') or low.startswith('/use') or low.startswith('/del'):
+        cmd = t.split(maxsplit=1)[0].split('@')[0].lower() if t else ''
+        if cmd in ('/left', '/use', '/del'):
             d = filament.load(); sp = filament.get(d, args[0]) if args else None
             if not sp: return telegram('Нет такой катушки. Список: /spools')
-            if low.startswith('/left'):
-                if len(args) < 2 or not re.fullmatch(r'\d+(\.\d+)?', args[1]):
+            if cmd == '/left':
+                if len(args) != 2 or not re.fullmatch(r'\d{1,7}([.,]\d+)?', args[1]):
                     return telegram('Формат: /left 2 430 — у катушки #2 осталось 430 г')
-                task, pct = self.ui.printing() if self.ui else (None, None)
-                filament.weigh(sp['id'], float(args[1]), task, pct, (self.job or {}).get('grams'))
+                weight = float(args[1].replace(',', '.'))
+                with self.lock:
+                    task, pct = self.ui.printing() if self.ui else (None, None)
+                    if self.job and not self.job.get('done'):
+                        task, pct = self.job['task'], self.job['pct']
+                    filament.weigh(sp['id'], weight, task, pct, (self.job or {}).get('grams'))
                 self.check_supply()
+                if not weight:
+                    return telegram('После печати катушка уйдёт в архив.' if task else 'Катушка в архиве. Вернуть — /restore НОМЕР ГРАММЫ.')
                 return telegram(filament.spools_text(tray))
-            elif low.startswith('/use'):
+            elif cmd == '/use':
                 with self.lock:
                     d = filament.load()
                     if not filament.get(d, sp['id']): return telegram('Нет такой катушки. Список: /spools')

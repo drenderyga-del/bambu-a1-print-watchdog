@@ -469,8 +469,9 @@ class UI:
                 color = color_from_text(value)
                 if not color: raise ValueError('Нужен цвет или код из шести символов, например 83BD45.')
                 sp['color'] = color
+                sp.pop('slicer_color', None)
                 filament.save(db)
-        if action == 'weigh' and filament.active(db, self.w.state.get('vt_tray')) == sp:
+        if action == 'weigh' and (filament.active(db, self.w.state.get('vt_tray')) == sp or not filament.get(filament.load(), sid)):
             self.show_spools(mid)
         else:
             self.spool_view(sid, mid)
@@ -615,6 +616,8 @@ class UI:
                 self.text('Bambu A1 · Сторож печати\n\n/status — печать и время до конца\n/photo — фото стола\n'
                           '/spools — взвесить или сменить катушку\n/stock — все катушки, цены и настройки\n'
                           '/add — новая катушка\n/history — печати и фотографии\n/stats — расход и стоимость\n\n'
+                          '/estimate 125 — запас и стоимость на 125 г\n/empty 2 — катушка закончилась\n'
+                          '/archive — архив · /restore 2 430 — вернуть\n/profile 2 — профиль для нарезки\n\n'
                           'Для выбора катушки напишите «печатаем фиолетовым» или «печатаем Blueberry».', HIDE_KEYBOARD)
             elif cmd in ('/status', 'статус'): self.send_card()
             elif cmd in ('/spools', 'катушки'): self.show_spools()
