@@ -1,7 +1,7 @@
 import json, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, threading, time
 from datetime import datetime
 import paho.mqtt.client as mqtt
-import filament, bot_ui, inspection, print_history
+import filament, bot_ui, inspection, print_history, spool_choice
 from delivery import Delivery
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -385,6 +385,8 @@ class Watch:
                     self.last_ai = 0
                     self.job = job = {'task': name, 'print_id': secrets.token_hex(16), 'events': [], 'pct': 0, 'done': False, 'grams': None,
                                       'start': datetime.now().isoformat(timespec='seconds')}
+                    job['check_external'] = True
+                    self.check_external(fresh='vt_tray' in update)
                     self.save_job()
                     threading.Thread(target=self.fetch_weight, args=(job,), daemon=True).start()
                     if self.ui and self.prev_state is not None:
@@ -407,6 +409,8 @@ class Watch:
                     self.incident(state=gs)
                 log('состояние', self.prev_state, '->', gs)
                 self.prev_state = gs
+            if 'vt_tray' in update and gs in ('RUNNING', 'PREPARE', 'PAUSE'):
+                self.check_external()
             if self.job and not self.job['done'] and gs in ('RUNNING', 'PAUSE'):
                 p = max(self.job['pct'], st.get('mc_percent') or 0)
                 if p != self.job['pct']: self.job['pct'] = p; self.save_job()
@@ -552,6 +556,25 @@ class Watch:
             except (OSError, TypeError) as e:
                 log('Запись задания не удалась:', type(e).__name__)
 
+    def check_external(self, fresh=True):
+        job = self.job
+        if not job or job['done'] or not job.get('check_external'): return
+        tray = self.state.get('vt_tray')
+        if not filament.external(tray): return
+        # A cached tray may still belong to the previous print. Check the
+        # first fresh report too, unless the operator has already been asked.
+        try:
+            warning = filament.check_default(tray)
+        except OSError as e:
+            log('Не удалось проверить катушку:', type(e).__name__)
+            return
+        if fresh or warning:
+            job.pop('check_external', None)
+            self.save_job()
+        if warning:
+            self.event(warning)
+            important('🧵 ' + warning)
+
     def fetch_weight(self, job):
         grams = filament.job_grams(job['task'])
         with self.lock:
@@ -658,7 +681,7 @@ class Watch:
         out = os.path.join(HERE, '.answer.txt')
         if os.path.exists(out): os.remove(out)
         ctx = (f'Ты помощник у 3D-принтера Bambu A1 (без AMS, одна внешняя катушка). Отвечай по-русски, коротко, '
-               f'только по данным ниже; если данных нет — так и скажи. Секретов (коды, токены) не знаешь и не выдумываешь.\n'
+               f'только по данным ниже; если данных нет — так и скажи. Ты не можешь менять катушки и не подтверждай смену. Секретов (коды, токены) не знаешь и не выдумываешь.\n'
                f'Сейчас {datetime.now():%Y-%m-%d %H:%M}.\n\nСТАТУС:\n{self.status_text()}\n\n'
                f'КАТУШКИ:\n{filament.spools_text(self.state.get("vt_tray"))}\n\nРАСХОД:\n{filament.stats_text(30)}\n\n'
                f'ВОПРОС: {q}')
@@ -670,6 +693,20 @@ class Watch:
 
     def handle_text(self, text):
         if self.ui and self.ui.on_text(text): return
+        request = spool_choice.parse(text)
+        if request:
+            with self.lock:
+                message, sid = spool_choice.choose(request, self.state, self.job)
+                if sid is not None:
+                    if self.job and not self.job.get('done'):
+                        self.job.pop('check_external', None)
+                    self.event(message)
+                    log('Катушка по сообщению: №', sid)
+            telegram(message)
+            if sid is not None:
+                self.check_supply()
+                if self.ui: self.ui.refresh_card()
+            return
         t = text.strip(); low = t.lower().split('@')[0]; args = t.split()[1:]
         tray = self.state.get('vt_tray')
         if low in ('/start', '/help', 'помощь'):
@@ -699,7 +736,13 @@ class Watch:
                 self.check_supply()
                 return telegram(filament.spools_text(tray))
             elif low.startswith('/use'):
-                filament.switch(d, sp['id'], *(self.ui.printing() if self.ui else (None, None)))
+                with self.lock:
+                    d = filament.load()
+                    if not filament.get(d, sp['id']): return telegram('Нет такой катушки. Список: /spools')
+                    filament.switch(d, sp['id'], *(self.ui.printing() if self.ui else (None, None)), tray=tray)
+                    filament.save(d)
+                self.check_supply()
+                return telegram(filament.spools_text(tray))
             else:
                 d['spools'].remove(sp)
                 if d.get('active') == sp['id']: d['active'] = None

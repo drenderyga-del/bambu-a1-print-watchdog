@@ -484,6 +484,63 @@ class WatchdogTests(unittest.TestCase):
         monitor.CFG.update(adaptive_ai=False, ai_every_s=240)
         self.assertEqual(self.w.check_interval(), 240)
 
+    def test_declaration_is_local_and_never_controls_the_printer(self):
+        self.report(gcode_state='FINISH')
+        filament.add('PLA Basic', 'AAAAAA', 500, 'Gray')
+        filament.add('PLA Basic', 'F55A74', 400, 'Purple')
+        self.w.ask_codex = Mock()
+        self.w.handle_text('Печатаем сегодня фиолетовым')
+        self.assertEqual(filament.load()['active'], 2)
+        self.assertIn('400 г', monitor.telegram.call_args.args[0])
+        self.w.ask_codex.assert_not_called()
+        self.w.client.publish.assert_not_called()
+        self.ui.refresh_card.assert_called()
+
+    def test_new_external_setting_asks_once_and_accepts_late_choice(self):
+        self.report(gcode_state='FINISH')
+        self.mocked(monitor, 'important')
+        filament.add('PLA Basic', '00AE42', 500, 'Apple Green')
+        filament.add('PLA Basic', 'F55A74', 400, 'Purple')
+        self.report(vt_tray={'tray_color': '00AE42FF', 'tray_type': 'PLA'})
+        self.w.handle_text('печатаем apple green')
+        change = dict(tray_color='5E43B7FF', tray_type='PLA')
+        self.report(gcode_state='PREPARE', subtask_name='next', mc_percent=0, vt_tray=change)
+        self.report(gcode_state='RUNNING', mc_percent=20, vt_tray=change)
+        self.w.job['grams'] = 40
+        monitor.important.assert_called_once()
+        self.assertIn('External', monitor.important.call_args.args[0])
+        self.assertIsNone(filament.load()['active'])
+        self.w.handle_text('печатаем фиолетовым')
+        self.report(gcode_state='FINISH', mc_percent=100)
+        self.assertEqual(filament.rows()[-1]['spool'], 2)
+        self.assertEqual(filament.load()['spools'][1]['remaining_g'], 360)
+        self.w.client.publish.assert_not_called()
+
+    def test_weigh_from_telegram_button_during_print_does_not_charge_twice(self):
+        sid = filament.add('PLA', 'AAAAAA', 500, 'Gray')
+        self.ui.show_spools = Mock()
+        self.ui.media_api = Mock(return_value={'ok': True, 'result': {'message_id': 33}})
+        self.press('weigh:1', mid=33)
+        self.w.handle_text('430,5')
+        sp = filament.get(filament.load(), sid)
+        self.assertEqual(filament.live_left(sp, 'box', 100, 25), 430.5)
+        self.report(gcode_state='FINISH')
+        self.assertEqual(filament.get(filament.load(), sid)['remaining_g'], 355.5)
+
+    def test_late_external_report_does_not_charge_previous_spool(self):
+        self.report(gcode_state='FINISH')
+        self.mocked(monitor, 'important')
+        filament.add('PLA', '00AE42', 500, 'Apple Green')
+        self.report(vt_tray={'tray_color': '00AE42FF', 'tray_type': 'PLA'})
+        self.w.handle_text('печатаем apple green')
+        self.report(gcode_state='RUNNING', subtask_name='next', mc_percent=1)
+        self.report(vt_tray={'tray_color': '5E43B7FF', 'tray_type': 'PLA'})
+        self.w.job['grams'] = 50
+        self.report(gcode_state='FINISH', mc_percent=100)
+        monitor.important.assert_called_once()
+        self.assertIsNone(filament.rows()[-1]['spool'])
+        self.assertEqual(filament.load()['spools'][0]['remaining_g'], 500)
+
     def test_shortage_warns_once_and_resets_after_fix(self):
         sid = filament.add('PLA', 'AAAAAA', 50, 'Test')
         self.report(mc_remaining_time=60)

@@ -615,7 +615,7 @@ class UI:
                 self.text('Bambu A1 · Сторож печати\n\n/status — печать и время до конца\n/photo — фото стола\n'
                           '/spools — взвесить или сменить катушку\n/stock — все катушки, цены и настройки\n'
                           '/add — новая катушка\n/history — печати и фотографии\n/stats — расход и стоимость\n\n'
-                          'Можно задать вопрос о печати обычным сообщением.', HIDE_KEYBOARD)
+                          'Для выбора катушки напишите «печатаем фиолетовым» или «печатаем Blueberry».', HIDE_KEYBOARD)
             elif cmd in ('/status', 'статус'): self.send_card()
             elif cmd in ('/spools', 'катушки'): self.show_spools()
             elif cmd == '/stock': self.show_stock()
@@ -761,7 +761,7 @@ class UI:
                     db['spools'].remove(sp)
                     if db.get('active') == sp['id']: db['active'] = None
                 else:
-                    filament.switch(db, sp['id'], *self.printing())
+                    filament.switch(db, sp['id'], *self.printing(), tray=self.w.state.get('vt_tray'))
                 filament.save(db)
             self.show_spools(mid)
             self.changed()

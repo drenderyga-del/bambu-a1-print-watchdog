@@ -178,6 +178,26 @@ Within half a minute a pinned card with the printer status appears in the bot. T
 - Text commands also work: `/status`, `/photo`, `/spools`, `/add PLA 68724D 750 Name`,
   `/left 2 430` (spool #2 has 430 g left), `/use 2`, `/del 2`, `/stats 7`, `/help`.
 
+### Choosing a spool without AMS
+
+Add spools manually with `/add` and enter the net filament weight. In Telegram, say
+**«сегодня печатаем фиолетовым»** (printing in purple today), **«печатаем Blueberry»** or
+**«печатаем №2»**. The bot matches a colour, name or ID against the inventory, reports the
+remaining weight and remembers the choice across prints. If several spools match, specify a name or ID.
+
+During a print use **«с начала печати №2»** to correct the spool for the whole current print, or
+**«поменял на №2»** when you have just physically switched spools. A switch splits usage by progress.
+The first option cannot overwrite an existing split. After weighing, use `/left 2 430` for 430 g net.
+
+The external holder does not identify the physical spool. The slicer colour and the printer's External
+setting can differ. The bot remembers External when you make a selection. If that setting changes
+and conflicts with the selected spool at the start of a print, the bot asks once. Unconfirmed usage
+is recorded without debiting a spool. If you swap spools without changing External, tell the bot.
+These commands update local accounting only. Printer settings, slicer profiles and calibrations stay unchanged.
+
+Run `python3 spool_choice.py` to see the selection. Use `python3 spool_choice.py --check "печатаем Purple"`
+to preview a match. Omit `--check` to save it while the printer is idle and telemetry is up to date.
+
 ### Starting prints from the terminal (optional)
 
 `print_job.py` sends a sliced 3mf to the printer over the network:

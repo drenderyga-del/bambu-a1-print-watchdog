@@ -4,6 +4,7 @@ import paho.mqtt.client as mqtt
 
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 from monitor import creds, find_ip
+import filament, spool_choice
 
 
 def plates(path):
@@ -129,7 +130,9 @@ def main():
     sn, code = creds(); ip = find_ip(); st = {}
     c = mqtt_client(ip, sn, code, st)
     spool = st.get('vt_tray', {})
-    print(f"Принтер: {st.get('gcode_state')}, катушка: {spool.get('tray_type')} #{(spool.get('tray_color') or '')[:6]}")
+    print(f"Принтер: {st.get('gcode_state')}, настройка External: {spool.get('tray_type')} #{(spool.get('tray_color') or '')[:6]}")
+    selected = filament.active(filament.load())
+    print('Учёт расхода:', spool_choice.describe(selected) if selected else 'катушка не выбрана')
     for p in pl:
         print(f"  стол {p['plate']}: «{p['name']}» — {p['time_min']} мин, {p['weight_g']} г, {p['filament']}")
     if a.cmd == 'info' or not pl:
