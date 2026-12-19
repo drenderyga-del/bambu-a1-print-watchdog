@@ -1,4 +1,5 @@
-import glob, json, os, re, zipfile
+import glob, json, os, re, uuid, zipfile
+from itertools import groupby
 from datetime import datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -43,13 +44,13 @@ def plate_grams(subtask):
 
 def load():
     try:
-        return json.load(open(SPOOLS))
+        with open(SPOOLS) as f: return json.load(f)
     except (OSError, ValueError):
         return {'spools': [], 'active': None}
 
 
 def save(d):
-    json.dump(d, open(SPOOLS, 'w'), ensure_ascii=False, indent=1)
+    with open(SPOOLS, 'w') as f: json.dump(d, f, ensure_ascii=False, indent=1)
 
 
 def norm_color(c):
@@ -82,18 +83,18 @@ def switch(d, new_id, task=None, pct=None):
     old = d.get('active'); d['active'] = new_id
     if not task or pct is None or old == new_id: return
     try:
-        sp = json.load(open(SPLIT))
+        with open(SPLIT) as f: sp = json.load(f)
     except (OSError, ValueError):
         sp = None
     if not sp or sp.get('task') != task:
         sp = {'task': task, 'seg': [[old, 0, None]]}
     sp['seg'].append([new_id, pct, datetime.now().isoformat(timespec='minutes')])
-    json.dump(sp, open(SPLIT, 'w'), ensure_ascii=False)
+    with open(SPLIT, 'w') as f: json.dump(sp, f, ensure_ascii=False)
 
 
 def segments(task, end_pct):
     try:
-        sp = json.load(open(SPLIT))
+        with open(SPLIT) as f: sp = json.load(f)
     except (OSError, ValueError):
         return None
     if sp.get('task') != task: return None
@@ -113,18 +114,19 @@ def used_now(task, grams, pct, sid):
 
 def record(task, grams, percent, finished, tray=None):
     seg = segments(task, 100 if finished else (percent or 0))
+    if seg is not None:
+        try: os.remove(SPLIT)
+        except OSError: pass
     if seg and grams is not None:
-        try:
-            os.remove(SPLIT)
-        except OSError:
-            pass
         d = load(); parts = []
+        print_id = uuid.uuid4().hex
+        ts = datetime.now().isoformat(timespec='seconds')
         for sid, p in seg:
             used = round(grams * p / 100, 1); s = get(d, sid)
-            row = {'ts': datetime.now().isoformat(timespec='seconds'), 'task': task, 'finished': finished,
+            row = {'print_id': print_id, 'ts': ts, 'task': task, 'finished': finished,
                    'percent': percent, 'plate_g': grams, 'used_g': used,
                    'spool': s and s['id'], 'type': s and s['type'], 'color': s and s['color']}
-            open(USAGE, 'a').write(json.dumps(row, ensure_ascii=False) + '\n')
+            with open(USAGE, 'a') as f: f.write(json.dumps(row, ensure_ascii=False) + '\n')
             if s:
                 s['remaining_g'] = round(s['remaining_g'] - used, 1)
                 parts.append(f'~{used} г с {label(s)}, осталось ~{max(s["remaining_g"], 0):.0f} г'
@@ -139,10 +141,10 @@ def record(task, grams, percent, finished, tray=None):
 def record_one(task, grams, percent, finished, tray=None):
     d = load(); s = active(d, tray)
     used = None if grams is None else round(grams if finished else grams * (percent or 0) / 100, 1)
-    row = {'ts': datetime.now().isoformat(timespec='seconds'), 'task': task, 'finished': finished,
+    row = {'print_id': uuid.uuid4().hex, 'ts': datetime.now().isoformat(timespec='seconds'), 'task': task, 'finished': finished,
            'percent': percent, 'plate_g': grams, 'used_g': used,
            'spool': s and s['id'], 'type': s and s['type'], 'color': s and s['color']}
-    open(USAGE, 'a').write(json.dumps(row, ensure_ascii=False) + '\n')
+    with open(USAGE, 'a') as f: f.write(json.dumps(row, ensure_ascii=False) + '\n')
     if used is None:
         return 'расход не посчитан: не нашёл 3mf с весом'
     if not s:
@@ -175,30 +177,45 @@ def spools_text(tray=None):
 def rows(days=None):
     out = []
     try:
-        for ln in open(USAGE):
-            r = json.loads(ln)
-            if days is None or datetime.fromisoformat(r['ts']) >= datetime.now() - timedelta(days=days):
-                out.append(r)
+        with open(USAGE) as f:
+            for ln in f:
+                r = json.loads(ln)
+                if days is None or datetime.fromisoformat(r['ts']) >= datetime.now() - timedelta(days=days):
+                    out.append(r)
     except OSError:
         pass
     return out
 
 
+def prints(rs):
+    def key(row):
+        return row.get('print_id') or tuple(row.get(k) for k in ('ts', 'task', 'percent', 'finished', 'plate_g'))
+
+    out = []
+    for _, group in groupby(rs, key=key):
+        parts = list(group)
+        item = {k: parts[0][k] for k in ('ts', 'task', 'percent', 'finished')}
+        grams = [r['used_g'] for r in parts if r['used_g'] is not None]
+        item['used_g'] = round(sum(grams), 1) if grams else None
+        out.append(item)
+    return out
+
+
 def stats_text(days=30):
-    rs = rows(days)
+    raw = rows(days); rs = prints(raw)
     if not rs: return f'За {days} дн. печатей не записано.'
     tot = sum(r['used_g'] or 0 for r in rs)
     by = {}
-    for r in rs:
+    for r in raw:
         k = f'{r["type"] or "?"} #{r["color"] or "?"}'
         by[k] = by.get(k, 0) + (r['used_g'] or 0)
     ok = sum(1 for r in rs if r['finished'])
-    lines = [f'За {days} дн.: {len(rs)} печатей ({ok} до конца, {len(rs) - ok} прервано), ~{tot:.0f} г']
+    lines = [f'За {days} дн.: печатей — {len(rs)} ({ok} до конца, {len(rs) - ok} прервано), ~{tot:.0f} г']
     lines += [f'  {k}: {g:.0f} г' for k, g in sorted(by.items(), key=lambda x: -x[1])]
     lines.append('\nПоследние:')
     for r in rs[-5:]:
         cut = '' if r['finished'] else f' (прервано на {r["percent"]}%)'
-        lines.append(f'  {r["ts"][5:16].replace("T", " ")} {r["task"]} — {r["used_g"] or "?"} г{cut}')
+        lines.append(f'  {r["ts"][5:16].replace("T", " ")} {r["task"]} — {r["used_g"] if r["used_g"] is not None else "?"} г{cut}')
     return '\n'.join(lines)
 
 

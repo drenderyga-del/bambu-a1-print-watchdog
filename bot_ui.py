@@ -50,10 +50,16 @@ def btn(text, data, style=None):
     return b
 
 
+def pause_keyboard(control_id):
+    return {'inline_keyboard': [[btn('▶️ Продолжить', f'resume:{control_id}', 'success'),
+                                 btn('⏹ Стоп', f'stop?:{control_id}', 'danger')]]}
+
+
 class UI:
     def __init__(self, watch, log, telegram):
         self.w = watch; self.log = log; self.telegram = telegram
-        self.tg = json.load(open(TG_FILE)); self.chat = self.tg['chat_id']
+        with open(TG_FILE) as f: self.tg = json.load(f)
+        self.chat = self.tg['chat_id']
         self.wiz = None
         self.card_widget = False; self.spools_mid = None
         self.card = self._load_card()
@@ -120,9 +126,11 @@ class UI:
         return t[:300]
 
     def card_data(self):
+        control_id = self.w.control_id
         st = self.w.state; gs = st.get('gcode_state') or '?'
         pct = st.get('mc_percent') or 0; rem = st.get('mc_remaining_time') or 0
-        d = {'s': gs, 'n': st.get('subtask_name') or '', 'p': pct, 'u': (st.get('updated') or '')[11:16]}
+        d = {'s': gs, 'n': st.get('subtask_name') or '', 'p': pct, 'u': (st.get('updated') or '')[11:16],
+             'control': control_id}
         if gs in ('RUNNING', 'PAUSE', 'PREPARE'):
             d['e'] = datetime.fromtimestamp(time.time() + rem * 60).strftime('%H:%M')
             d['r'] = f'{rem // 60} ч {rem % 60} мин'
@@ -130,11 +138,11 @@ class UI:
             d['t'] = f'{st.get("nozzle_temper", 0):.0f}° / {st.get("bed_temper", 0):.0f}°'
             g = self.w.job and self.w.job.get('grams')
             if g: d['g'] = f'~{g * pct / 100:.0f} из {g:.0f} г'
-        try:
-            last = open(os.path.join(HERE, 'verdicts.log')).read().strip().splitlines()[-1].split('\t')
-            if self.fresh_verdict(last): d['c'] = [last[1], last[0][11:16], last[2]]
-        except (OSError, IndexError):
-            pass
+        last = self.w.last_verdict()
+        if gs == 'RUNNING' and self.w.ai_issue:
+            d['c'] = ['suspect', d['u'], self.w.ai_issue]
+        elif last:
+            d['c'] = [last[1], last[0][11:16], last[2]]
         sp = filament.active(filament.load(), st.get('vt_tray'))
         if sp: d['sp'] = [sp['name'] or sp['type'], sp['color'], round(max(self.left(sp), 0))]
         def shrink(d, n):
@@ -157,22 +165,15 @@ class UI:
     def on_widget_query(self, q):
         data = q.get('data') or ''; mid = q.get('message_id'); qid = q['id']
         ans = lambda t: self.api('answerWidgetQuery', {'widget_query_id': qid, 'data': t[:300]})
-        if str(q.get('chat', {}).get('id', self.chat)) != str(self.chat): return ans('чужой чат')
+        if str(q.get('chat', {}).get('id')) != str(self.chat): return ans('чужой чат')
         self.log('виджет:', data)
         if data == 'photo':
             ans('фото придёт в чат')
             return self.w.handle_text('/photo')
-        if data in ('pause', 'resume', 'stop'):
-            ans({'pause': 'ставлю паузу…', 'resume': 'продолжаю…', 'stop': 'останавливаю…'}[data])
-            want = {'pause': ('PAUSE',), 'resume': ('RUNNING',), 'stop': ('FAILED', 'IDLE', 'FINISH')}[data]
-            self.w.client.publish(f'device/{self.w.sn}/request',
-                                  json.dumps({'print': {'sequence_id': '0', 'command': data, 'param': ''}}))
-            for _ in range(20):
-                time.sleep(1)
-                if self.w.state.get('gcode_state') in want: break
-            gs = self.w.state.get('gcode_state')
-            if gs not in want: self.text(f'❗️ Принтер не выполнил «{data}», состояние {gs}')
-            self.card_text = None; return self.refresh_card()
+        command, _, control_id = data.partition(':')
+        if command in ('pause', 'resume', 'stop'):
+            if not self.card_widget or not mid or mid != self.card: return ans('Откройте /status.')
+            return self.run_control(command, control_id, ans)
         d = filament.load(); k, _, rest = data.partition(':')
         if k == 'add':
             t, c, g = (rest.split('|') + ['', '', ''])[:3]
@@ -199,9 +200,15 @@ class UI:
         if mid != self.spools_mid: self.spools_mid = mid
         self.sync_spools()
 
-    def fresh_verdict(self, last):
-        start = (self.w.job or {}).get('start')
-        return not start or last[0].replace(' ', 'T') >= start
+    def ai_status(self, gs):
+        if gs == 'RUNNING' and self.w.ai_issue: return '⚠️ ' + self.w.ai_issue
+        last = self.w.last_verdict()
+        if not last: return '⏳ эту печать ещё не проверял'
+        icon = {'ok': '✅', 'suspect': '⚠️', 'fail': '❌'}.get(last[1], '❔')
+        age = (datetime.now() - datetime.fromisoformat(last[0])).total_seconds()
+        if gs == 'RUNNING' and age > 600:
+            return f'⚠️ кадры не проверяются с {last[0][11:16]}, автопаузы нет'
+        return f'{icon} {last[0][11:16]} {last[2]}'
 
     def printing(self):
         st = self.w.state
@@ -226,7 +233,8 @@ class UI:
 
     def _load_card(self):
         try:
-            c = json.load(open(CARD_FILE)); self.card_widget = c.get('widget', False); return c.get('id')
+            with open(CARD_FILE) as f: c = json.load(f)
+            self.card_widget = c.get('widget', False); return c.get('id')
         except (OSError, ValueError):
             return None
 
@@ -253,19 +261,7 @@ class UI:
             h.append(f'<h3>{icon} Готово{done}</h3>' if gs == 'FINISH' else
                      f'<h3>{icon} Печать остановлена{done}</h3>' if gs == 'FAILED' else f'<h3>{icon} Принтер свободен</h3>')
             rows = []
-        try:
-            if gs not in ('RUNNING', 'PAUSE', 'PREPARE'): raise IndexError
-            last = open(os.path.join(HERE, 'verdicts.log')).read().strip().splitlines()[-1].split('\t')
-            if not self.fresh_verdict(last):
-                rows.append(('Codex', '⏳ эту печать ещё не проверял')); raise IndexError
-            icon = {'ok': '✅', 'suspect': '⚠️', 'fail': '❌'}.get(last[1], '❔')
-            age = (datetime.now() - datetime.fromisoformat(last[0].replace(' ', 'T'))).total_seconds()
-            if gs == 'RUNNING' and age > 600:
-                rows.append(('Codex', f'⚠️ кадры не проверяются с {last[0][11:16]}, автопаузы нет'))
-            else:
-                rows.append(('Codex', f'{icon} {last[0][11:16]} {last[2]}'))
-        except (OSError, IndexError):
-            pass
+        if gs in ('RUNNING', 'PAUSE', 'PREPARE'): rows.append(('Codex', self.ai_status(gs)))
         sp = filament.active(filament.load(), st.get('vt_tray'))
         rows.append(('Катушка', f'{dot(sp["color"])} {sp["name"] or sp["type"]}, ~{max(self.left(sp), 0):.0f} г'
                      if sp else 'не выбрана'))
@@ -275,11 +271,11 @@ class UI:
         h.append(f'<footer>обновлено {upd[11:16] or "—"}</footer>')
         return ''.join(h)
 
-    def card_kb(self):
+    def card_kb(self, control_id):
         gs = self.w.state.get('gcode_state')
         row = [btn('📷 Фото', 'photo', 'primary')]
-        if gs == 'RUNNING': row.append(btn('⏸ Пауза', 'pause?', 'danger'))
-        if gs == 'PAUSE': row += [btn('▶️ Продолжить', 'resume', 'success'), btn('⏹ Стоп', 'stop?', 'danger')]
+        if control_id and gs == 'RUNNING': row.append(btn('⏸ Пауза', f'pause?:{control_id}', 'danger'))
+        if control_id and gs == 'PAUSE': row += pause_keyboard(control_id)['inline_keyboard'][0]
         return {'inline_keyboard': [row + [btn('🧵 Катушки', 'spools+')]]}
 
     def send_card(self):
@@ -289,13 +285,15 @@ class UI:
             body = self.card_data()
             mid = self.widget('card', body); self.card_widget = bool(mid)
             if not mid:
+                control_id = self.w.control_id
                 body = self.card_html()
-                r = self.rich(body, self.card_kb(), plain=self.w.status_text())
+                r = self.rich(body, self.card_kb(control_id), plain=self.w.status_text())
+                body = (body, control_id)
                 mid = r.get('ok') and r['result']['message_id']
             if mid:
                 if self.card: self.api('unpinChatMessage', {'chat_id': self.chat, 'message_id': self.card})
                 self.card = mid; self.card_text = body
-                json.dump({'id': self.card, 'widget': self.card_widget}, open(CARD_FILE, 'w'))
+                with open(CARD_FILE, 'w') as f: json.dump({'id': self.card, 'widget': self.card_widget}, f)
                 self.api('pinChatMessage', {'chat_id': self.chat, 'message_id': mid, 'disable_notification': True})
 
     def refresh_card(self):
@@ -305,11 +303,12 @@ class UI:
                 body = self.card_data()
                 if body != self.card_text and self.widget_data(self.card, body): self.card_text = body
                 return
+            control_id = self.w.control_id
             body = self.card_html()
-            if body == self.card_text: return
-            r = self.rich(body, self.card_kb(), plain=self.w.status_text(), edit=self.card)
+            if (body, control_id) == self.card_text: return
+            r = self.rich(body, self.card_kb(control_id), plain=self.w.status_text(), edit=self.card)
             if r.get('ok') or 'not modified' in r.get('description', ''):
-                self.card_text = body
+                self.card_text = (body, control_id)
             elif 'not found' in r.get('description', '') or "can't be edited" in r.get('description', ''):
                 self.card = None
 
@@ -427,14 +426,14 @@ class UI:
         return sid
 
     def stats_html(self, days=30):
-        rs = filament.rows(days)
+        raw = filament.rows(days); rs = filament.prints(raw)
         if not rs: return f'<h3>📈 Расход за {days} дн.</h3><p>Печатей не записано.</p>'
         tot = sum(r['used_g'] or 0 for r in rs); ok = sum(1 for r in rs if r['finished'])
         by = {}
-        for r in rs:
+        for r in raw:
             k = (r['color'] or '', r['type'] or '?'); by[k] = by.get(k, 0) + (r['used_g'] or 0)
         h = [f'<h3>📈 Расход за {days} дн.</h3>',
-             f'<p><b>~{tot:.0f} г</b> · {len(rs)} печатей ({ok} до конца, {len(rs) - ok} прервано)</p>',
+             f'<p><b>~{tot:.0f} г</b> · печатей — {len(rs)} ({ok} до конца, {len(rs) - ok} прервано)</p>',
              '<table striped compact><tr><th>Пластик</th><th>Ушло</th></tr>']
         h += [f'<tr><td>{dot(c)} {esc(t)} #{esc(c or "?")}</td><td align="right">{g:.0f} г</td></tr>'
               for (c, t), g in sorted(by.items(), key=lambda x: -x[1])]
@@ -442,7 +441,7 @@ class UI:
         for r in rs[-5:][::-1]:
             cut = '' if r['finished'] else f' (прервано на {r["percent"]}%)'
             h.append(f'<tr><td>{r["ts"][5:16].replace("T", " ")}</td><td>{esc(r["task"])}{cut}</td>'
-                     f'<td align="right">{r["used_g"] or "?"} г</td></tr>')
+                     f'<td align="right">{r["used_g"] if r["used_g"] is not None else "?"} г</td></tr>')
         h.append('</table>')
         return ''.join(h)
 
@@ -470,15 +469,54 @@ class UI:
             self.wiz = {'step': 'type'}; self.wiz_step(); return True
         return False
 
+    def run_control(self, command, control_id, answer, message=None):
+        error = self.w.send_control(command, control_id)
+        if error: return answer(error)
+        self.log('Telegram: нажато', command)
+        answer('Команда отправлена')
+        ok = self.w.wait_control(command, control_id)
+        if not ok:
+            self.text('Принтер не подтвердил команду. Проверьте /status.')
+        elif message and message['message_id'] != self.card and command in ('resume', 'stop'):
+            note = (f'▶️ Продолжено в {datetime.now():%H:%M}, слой {self.w.state.get("layer_num")}'
+                    if command == 'resume' else '⏹ Печать остановлена')
+            key = 'caption' if 'caption' in message or 'photo' in message else 'text'
+            r = self.api('editMessageCaption' if key == 'caption' else 'editMessageText',
+                         {'chat_id': self.chat, 'message_id': message['message_id'],
+                          key: (message.get(key) or '')[:900] + '\n\n' + note,
+                          'reply_markup': {'inline_keyboard': []}})
+            if not r.get('ok'): self.text(note)
+        self.card_text = None
+        self.refresh_card()
+
     def on_callback(self, cq):
         data = cq.get('data') or ''; msg = cq.get('message', {}); mid = msg.get('message_id')
-        if data == 'resume': return False
-        if data == 'card':
-            self.toast(cq, 'Обновлено')
-            self.card = mid; self.card_text = None; self.refresh_card(); return True
+        if str(msg.get('chat', {}).get('id')) != str(self.chat): return False
+        action, _, control_id = data.partition(':')
+        if action in ('pause?', 'stop?', 'pause!', 'stop!', 'resume', 'card'):
+            if action == 'card':
+                if not control_id or control_id != self.w.control_id:
+                    self.toast(cq, 'Откройте /status.'); return True
+                self.toast(cq, 'Отменено')
+                kb = self.card_kb(control_id) if mid == self.card else pause_keyboard(control_id)
+                self.api('editMessageReplyMarkup', {'chat_id': self.chat, 'message_id': mid, 'reply_markup': kb})
+                return True
+            command = action.rstrip('?!')
+            if action.endswith('?'):
+                error = self.w.control_error(command, control_id)
+                if error:
+                    self.toast(cq, error, True); return True
+                self.toast(cq)
+                what = 'пауза' if command == 'pause' else 'остановить печать совсем'
+                kb = [[btn(f'Да, {what}', f'{command}!:{control_id}', 'danger'), btn('Нет', f'card:{control_id}')]]
+                self.api('editMessageReplyMarkup', {'chat_id': self.chat, 'message_id': mid,
+                                                    'reply_markup': {'inline_keyboard': kb}})
+            else:
+                self.run_control(command, control_id, lambda text: self.toast(cq, text), msg)
+            return True
         if data == 'photo':
             self.toast(cq, 'Снимаю…')
-            threading.Thread(target=self.w.handle_text, args=('/photo',), daemon=True).start(); return True
+            self.w.handle_text('/photo'); return True
         if data == 'spools': self.toast(cq); self.show_spools(mid); return True
         if data == 'spools+': self.toast(cq); self.show_spools(); return True
         if data.startswith('sp:'): self.toast(cq); self.spool_view(data[3:], mid); return True
@@ -523,21 +561,4 @@ class UI:
         if data == 'stats' or data.startswith('stats:'):
             self.toast(cq); days = int(data[6:]) if data.startswith('stats:') else 30
             self.show_stats(days, mid if data.startswith('stats:') else None); return True
-        if data in ('pause?', 'stop?'):
-            self.toast(cq); what = 'Пауза' if data == 'pause?' else 'Остановить печать совсем'
-            self.api('editMessageReplyMarkup', {'chat_id': self.chat, 'message_id': mid, 'reply_markup': {
-                'inline_keyboard': [[btn(f'Да: {what.lower()}', data[:-1] + '!', 'danger'), btn('Нет', 'card')]]}})
-            return True
-        if data in ('pause!', 'stop!'):
-            cmd = data[:-1]
-            want = {'pause': 'PAUSE', 'stop': ('FAILED', 'IDLE', 'FINISH')}[cmd]
-            self.log('Telegram: нажато', cmd)
-            self.w.client.publish(f'device/{self.w.sn}/request',
-                                  json.dumps({'print': {'sequence_id': '0', 'command': cmd, 'param': ''}}))
-            for _ in range(20):
-                time.sleep(1)
-                if self.w.state.get('gcode_state') in want: break
-            gs = self.w.state.get('gcode_state'); ok = gs in want
-            self.toast(cq, ('Пауза' if cmd == 'pause' else 'Остановлено') if ok else f'Не получилось: {gs}', not ok)
-            self.card = mid; self.card_text = None; self.refresh_card(); return True
         self.toast(cq); return True

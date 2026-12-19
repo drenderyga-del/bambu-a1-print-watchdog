@@ -1,10 +1,12 @@
-import json, os, re, socket, ssl, struct, subprocess, sys, threading, time
+import json, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, threading, time
 from datetime import datetime
 import paho.mqtt.client as mqtt
 import filament, bot_ui
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CFG = json.load(open(os.path.join(HERE, 'config.json' if os.path.exists(os.path.join(HERE, 'config.json')) else 'config.example.json')))
+CONFIG = os.path.join(HERE, 'config.json')
+with open(CONFIG if os.path.exists(CONFIG) else os.path.join(HERE, 'config.example.json')) as f:
+    CFG = json.load(f)
 FRAMES = os.path.join(HERE, 'frames'); os.makedirs(FRAMES, exist_ok=True)
 JOB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.job.json')
 CONF = os.path.expanduser('~/Library/Application Support/BambuStudio/BambuStudio.conf')
@@ -51,13 +53,14 @@ def find_ip():
 TG_FILE = os.path.join(HERE, 'telegram.json')
 
 
-RESUME_KB = {'inline_keyboard': [[{'text': '▶️ Продолжить', 'callback_data': 'resume', 'style': 'success'},
-                                  {'text': '⏹ Стоп', 'callback_data': 'stop?', 'style': 'danger'}]]}
+CONTROL_FROM = {'pause': 'RUNNING', 'resume': 'PAUSE', 'stop': 'PAUSE'}
+CONTROL_TO = {'pause': ('PAUSE',), 'resume': ('RUNNING',), 'stop': ('FAILED', 'IDLE', 'FINISH')}
+STALE_CONTROL = 'Печать или её состояние изменились. Откройте /status.'
 
 
 def tg_api(method, data, timeout=20):
     import urllib.request
-    tg = json.load(open(TG_FILE))
+    with open(TG_FILE) as f: tg = json.load(f)
     req = urllib.request.Request(f'https://api.telegram.org/bot{tg["token"]}/{method}', json.dumps(data).encode(),
                                  {'Content-Type': 'application/json'})
     return json.loads(urllib.request.urlopen(req, timeout=timeout).read())
@@ -66,7 +69,7 @@ def tg_api(method, data, timeout=20):
 def telegram(text, photo=None, buttons=None):
     import urllib.request, uuid
     try:
-        tg = json.load(open(TG_FILE))
+        with open(TG_FILE) as f: tg = json.load(f)
     except (OSError, ValueError):
         return
     if not tg.get('chat_id'): return
@@ -165,15 +168,22 @@ def grab_frame(ip, code):
     return img
 
 
+FRAME_LOCK = threading.Lock()
+
+
 def save_frame(img):
-    raw = os.path.join(FRAMES, 'raw.jpg'); open(raw, 'wb').write(img)
-    latest = os.path.join(FRAMES, 'latest.jpg')
-    subprocess.run(['sips', '--resampleWidth', '1024', raw, '--out', latest], capture_output=True)
-    stamp = os.path.join(FRAMES, datetime.now().strftime('%Y%m%d_%H%M%S') + '.jpg')
-    subprocess.run(['cp', latest, stamp])
-    old = sorted(f for f in os.listdir(FRAMES) if f[:2] == '20')
-    for f in old[:-KEEP_FRAMES]:
-        os.remove(os.path.join(FRAMES, f))
+    with FRAME_LOCK:
+        raw = os.path.join(FRAMES, 'raw.jpg')
+        with open(raw, 'wb') as f: f.write(img)
+        stamp = os.path.join(FRAMES, datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.jpg')
+        subprocess.run(['sips', '--resampleWidth', '1024', raw, '--out', stamp], capture_output=True, check=True)
+        latest = os.path.join(FRAMES, 'latest.jpg')
+        shutil.copyfile(stamp, latest + '.tmp')
+        os.replace(latest + '.tmp', latest)
+        old = sorted(f for f in os.listdir(FRAMES) if re.fullmatch(r'20\d{6}_\d{6}(?:_\d{6})?\.jpg', f))
+        for f in old[:-max(1, KEEP_FRAMES)]:
+            os.remove(os.path.join(FRAMES, f))
+        return stamp
 
 
 AI_EVERY = CFG.get('ai_every_s', 180)
@@ -279,11 +289,16 @@ class Watch:
         for f in os.listdir(FRAMES):
             if f.startswith('ok_'): os.remove(os.path.join(FRAMES, f))
         self.lock = threading.Lock()
+        self.control_id = self.previous_control_id = None
+        self.report_at = None
+        self.pending_until = 0
+        self.ai_fails = 0
+        self.ai_issue = None
         self.own_pause = None
         self.last_ai = 0
         self.job = None
         try:
-            self.job = json.load(open(JOB_FILE))
+            with open(JOB_FILE) as f: self.job = json.load(f)
         except (OSError, ValueError):
             pass
         try:
@@ -292,6 +307,8 @@ class Watch:
             log('интерфейс бота не загружен:', e); self.ui = None
 
     def on_connect(self, c, u, f, rc, p=None):
+        with self.lock:
+            self.control_id = self.previous_control_id = self.report_at = None
         log('MQTT подключено', rc)
         c.subscribe(f'device/{self.sn}/report')
         c.publish(f'device/{self.sn}/request', json.dumps({'pushing': {'sequence_id': '0', 'command': 'pushall'}}))
@@ -301,22 +318,40 @@ class Watch:
             d = json.loads(m.payload).get('print', {})
         except ValueError:
             return
+        update = {k: v for k, v in d.items() if k in self.KEYS}
+        if not update: return
         with self.lock:
-            self.state.update({k: v for k, v in d.items() if k in self.KEYS})
+            old_name = self.state.get('subtask_name', '')
+            self.state.update(update)
+            now = time.monotonic()
+            if self.report_at is not None and now - self.report_at > 60:
+                self.control_id = self.previous_control_id = None
+                if 'gcode_state' not in update:
+                    c.publish(f'device/{self.sn}/request', json.dumps({'pushing': {'sequence_id': '0', 'command': 'pushall'}}))
+            self.report_at = now
             self.state['updated'] = datetime.now().isoformat(timespec='seconds')
             st = self.state
             name = st.get('subtask_name', '')
             gs = st.get('gcode_state')
-            if gs and gs != self.prev_state:
+            if ('gcode_state' in update or self.control_id) and (
+                    not self.control_id or gs != self.prev_state or name != old_name):
+                self.previous_control_id = self.control_id if name == old_name or not name else None
+                self.control_id = secrets.token_hex(8)
+                self.pending_until = 0
+            if name != old_name:
+                self.own_pause = None
+            if gs and (gs != self.prev_state or (name and name != old_name and gs in ('RUNNING', 'PREPARE'))):
                 mine = gs == 'PAUSE' and self.own_pause is not None
                 if self.prev_state == 'PAUSE' and gs == 'RUNNING' and self.own_pause:
                     f, layer, reason = self.own_pause
-                    json.dump({'subtask': name, 'frame': f, 'layer': layer, 'reason': reason},
-                              open(CONFIRMED, 'w'), ensure_ascii=False)
+                    with open(CONFIRMED, 'w') as out:
+                        json.dump({'subtask': name, 'start': (self.job or {}).get('start'),
+                                   'frame': f, 'layer': layer, 'reason': reason}, out, ensure_ascii=False)
                     self.own_pause = None; self.last_ai = time.time()
                     log('продолжено человеком — кадр', f, 'считаю нормой')
                 if gs in ('FAILED', 'FINISH', 'IDLE'): self.own_pause = None
                 if gs in ('PREPARE', 'RUNNING') and name and (not self.job or self.job['task'] != name or self.job['done']):
+                    self.last_ai = 0
                     self.job = job = {'task': name, 'pct': 0, 'done': False, 'grams': None,
                                       'start': datetime.now().isoformat(timespec='seconds')}
                     def fetch(job=job):
@@ -352,31 +387,65 @@ class Watch:
             for c in sorted(codes - self.prev_codes):
                 self.incident(line=f'{hms_text(c) or "предупреждение принтера"} ({fmt_code(c)})')
             self.prev_codes = codes
-            json.dump(st, open(os.path.join(HERE, 'status.json'), 'w'), ensure_ascii=False, indent=1)
+            with open(os.path.join(HERE, 'status.json'), 'w') as f:
+                json.dump(st, f, ensure_ascii=False, indent=1)
 
-    def pause(self, verdict, reason):
+    def control_error(self, command, control_id):
+        if (not control_id or control_id != self.control_id or command not in CONTROL_FROM
+                or self.state.get('gcode_state') != CONTROL_FROM[command]):
+            return STALE_CONTROL
+        if not self.client.is_connected() or self.report_at is None or time.monotonic() - self.report_at > 60:
+            return 'Нет свежих данных от принтера. Проверьте связь и откройте /status.'
+        if time.monotonic() < self.pending_until:
+            return 'Команда уже отправлена. Жду ответа принтера.'
+
+    def send_control(self, command, control_id, own_pause=None):
+        with self.lock:
+            error = self.control_error(command, control_id)
+            if error: return error
+            result = self.client.publish(f'device/{self.sn}/request',
+                                         json.dumps({'print': {'sequence_id': '0', 'command': command, 'param': ''}}))
+            if result.rc != mqtt.MQTT_ERR_SUCCESS: return 'Не удалось передать команду принтеру.'
+            self.pending_until = time.monotonic() + 20
+            if own_pause: self.own_pause = own_pause
+
+    def wait_control(self, command, control_id):
+        for _ in range(20):
+            time.sleep(1)
+            with self.lock:
+                if self.control_id != control_id:
+                    return self.previous_control_id == control_id and self.state.get('gcode_state') in CONTROL_TO[command]
+        return False
+
+    def pause(self, verdict, reason, control_id, source):
+        if control_id != self.control_id: return
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        subprocess.run(['cp', os.path.join(FRAMES, 'latest.jpg'), os.path.join(FRAMES, f'PAUSE_{stamp}.jpg')])
-        auto = CFG.get('auto_pause', True)
         frame = os.path.join(FRAMES, f'PAUSE_{stamp}.jpg')
+        shutil.copyfile(source, frame)
+        auto = CFG.get('auto_pause', True)
+        st = dict(self.state)
+        ok = False
         if auto:
-            self.own_pause = (frame, self.state.get('layer_num'), reason)
-            self.client.publish(f'device/{self.sn}/request',
-                                json.dumps({'print': {'sequence_id': '0', 'command': 'pause', 'param': ''}}))
-            log('ОТПРАВЛЕНА ПАУЗА:', verdict, reason)
-            for _ in range(20):
-                time.sleep(1)
-                if self.state.get('gcode_state') == 'PAUSE': break
-        ok = self.state.get('gcode_state') == 'PAUSE'
-        if not ok: self.own_pause = None
+            own = (frame, st.get('layer_num'), reason)
+            error = self.send_control('pause', control_id, own)
+            if error == STALE_CONTROL: return
+            if error:
+                log('пауза не отправлена:', error)
+            else:
+                log('ОТПРАВЛЕНА ПАУЗА:', verdict, reason)
+                ok = self.wait_control('pause', control_id)
+                with self.lock:
+                    if self.own_pause != own: return
+                    if not ok: self.own_pause = None
+                    paused_id = self.control_id
         rejected = any(h.get('attr') == 0x05000400 and h.get('code') == 0x00010007 for h in self.state.get('hms', []))
         title = ('⏸ Сторож поставил паузу' if ok else
                  '❗️ Принтер отклонил паузу (нужен Developer Mode), остановите сами' if auto and rejected else
                  '❗️ Не удалось поставить паузу' if auto else '⚠️ Похоже на сбой')
-        st = self.state
+        action = 'Если всё в порядке, нажмите «Продолжить».' if ok else 'Проверьте принтер.'
         notify(title, f'{st.get("subtask_name") or ""} · {st.get("mc_percent")}%, слой {st.get("layer_num")}/'
-               f'{st.get("total_layer_num")}\n\nCodex: {reason}\n\nЕсли всё в порядке, нажмите «Продолжить».',
-               os.path.join(FRAMES, f'PAUSE_{stamp}.jpg'), RESUME_KB if ok else None)
+               f'{st.get("total_layer_num")}\n\nCodex: {reason}\n\n{action}',
+               frame, bot_ui.pause_keyboard(paused_id) if ok else None)
 
     def incident(self, line=None, state=None, extra=None):
         with self.inc_lock:
@@ -384,6 +453,7 @@ class Watch:
             if line and line not in self.inc['lines']: self.inc['lines'].append(line)
             if state: self.inc['state'] = state
             if extra: self.inc['extra'] = extra
+            if state or 'control_id' not in self.inc: self.inc['control_id'] = self.control_id
             if self.inc['timer']: self.inc['timer'].cancel()
             self.inc['timer'] = threading.Timer(8, self.flush_incident); self.inc['timer'].daemon = True
             self.inc['timer'].start()
@@ -412,13 +482,15 @@ class Watch:
             body += '\n\n' + (hints[0] if hints else 'Посмотрите на принтер, поправьте и нажмите «Продолжить».')
         if inc.get('extra'): body += '\n\n' + inc['extra']
         if codes: body += f'\n\nкод {", ".join(codes)}'
-        kb = RESUME_KB if gs == 'PAUSE' else None
+        kb = bot_ui.pause_keyboard(inc['control_id']) if gs == 'PAUSE' and inc['control_id'] else None
+        photo = None
         if gs in ('RUNNING', 'PAUSE', 'PREPARE', 'FINISH', 'FAILED'):
             try:
-                save_frame(grab_frame(self.ip, self.code))
+                photo = save_frame(grab_frame(self.ip, self.code))
             except Exception as e:
                 log('свежий кадр для уведомления не получен:', e)
-        notify(head, body, os.path.join(FRAMES, 'latest.jpg'), kb)
+                body += '\n\nСвежий кадр получить не удалось.'
+        notify(head, body, photo, kb)
 
     def notify_fresh(self, title, text, buttons=None):
         def go():
@@ -431,7 +503,7 @@ class Watch:
 
     def save_job(self):
         try:
-            json.dump(self.job, open(JOB_FILE, 'w'), ensure_ascii=False)
+            with open(JOB_FILE, 'w') as f: json.dump(self.job, f, ensure_ascii=False)
         except (OSError, TypeError):
             pass
 
@@ -439,6 +511,20 @@ class Watch:
         f = os.path.join(HERE, '.last_restart')
         if os.path.exists(f) and time.time() - os.path.getmtime(f) < 600: return False
         open(f, 'w').close(); return True
+
+    def last_verdict(self):
+        try:
+            with open(os.path.join(HERE, 'verdicts.log'), 'rb') as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(0, size - 8192))
+                line = f.read().splitlines()[-1].decode()
+            stamp, verdict, reason = line.split('\t', 2)
+            start = (self.job or {}).get('start')
+            when = datetime.fromisoformat(stamp)
+            if start and when < datetime.fromisoformat(start): return None
+            return stamp, verdict, reason
+        except (OSError, IndexError, ValueError):
+            return None
 
     def status_text(self):
         st = self.state; gs = st.get('gcode_state') or '?'
@@ -452,12 +538,12 @@ class Watch:
                   f'сопло {st.get("nozzle_temper", 0):.0f}°, стол {st.get("bed_temper", 0):.0f}°']
             g = self.job and self.job.get('grams')
             if g: t.append(f'на эту печать ~{g:.0f} г, израсходовано ~{g * (st.get("mc_percent") or 0) / 100:.0f} г')
-        try:
-            last = open(os.path.join(HERE, 'verdicts.log')).read().strip().splitlines()[-1].split('\t')
+        last = self.last_verdict()
+        if self.ai_issue and gs == 'RUNNING':
+            t.append('⚠️ ' + self.ai_issue)
+        elif last:
             when = last[0][11:16] if last[0][:10] == f'{datetime.now():%Y-%m-%d}' else last[0][5:16]
             t.append(f'Codex (последняя проверка {when}): {last[1]} — {last[2]}')
-        except (OSError, IndexError):
-            pass
         sp = filament.active(filament.load(), st.get('vt_tray'))
         t.append('Катушка: ' + (f'{filament.label(sp)}, ~{max(sp["remaining_g"], 0):.0f} г' if sp else 'не выбрана (/spools)'))
         return '\n'.join(t)
@@ -469,9 +555,12 @@ class Watch:
         except OSError as e:
             raise RuntimeError('камера не отвечает' + (' (принтер в сети — сторож перезапустится сам в течение 3 мин)'
                                                        if ping_ok(self.ip) else ', принтер не в сети (выключен?)')) from e
-        open(out, 'wb').write(img)
+        with open(out, 'wb') as f: f.write(img)
         small = os.path.join(FRAMES, 'bed_now_small.jpg')
-        subprocess.run(['sips', '--resampleWidth', '1280', out, '--out', small], capture_output=True)
+        try:
+            subprocess.run(['sips', '--resampleWidth', '1280', out, '--out', small], capture_output=True, check=True)
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError('Не получилось обработать фото. Попробуйте ещё раз.') from e
         return small
 
     def ask_codex(self, q):
@@ -526,7 +615,7 @@ class Watch:
 
     def tg_loop(self):
         try:
-            chat = str(json.load(open(TG_FILE))['chat_id'])
+            with open(TG_FILE) as f: chat = str(json.load(f)['chat_id'])
             if self.ui: self.ui.setup()
             threading.Thread(target=self.card_loop, daemon=True).start()
         except Exception as e:
@@ -565,33 +654,9 @@ class Watch:
                             except Exception as e:
                                 log('Telegram кнопка:', e); tg_api('answerCallbackQuery', {'callback_query_id': cq['id'], 'text': f'Ошибка: {e}'})
                                 return True
-                        if cq.get('data') != 'resume':
-                            threading.Thread(target=run_cb, daemon=True).start(); continue
-                    msg = cq.get('message', {})
-                    if str(msg.get('chat', {}).get('id')) != chat or cq.get('data') != 'resume':
-                        tg_api('answerCallbackQuery', {'callback_query_id': cq['id']}); continue
-                    gs = self.state.get('gcode_state')
-                    if gs != 'PAUSE':
-                        tg_api('answerCallbackQuery', {'callback_query_id': cq['id'], 'text': f'Принтер не на паузе ({gs})'})
-                        continue
-                    log('Telegram: нажато «Продолжить»')
-                    self.client.publish(f'device/{self.sn}/request',
-                                        json.dumps({'print': {'sequence_id': '0', 'command': 'resume', 'param': ''}}))
-                    for _ in range(20):
-                        time.sleep(1)
-                        if self.state.get('gcode_state') == 'RUNNING': break
-                    gs = self.state.get('gcode_state')
-                    tg_api('answerCallbackQuery', {'callback_query_id': cq['id'],
-                                                   'text': 'Продолжено' if gs == 'RUNNING' else f'Не получилось: {gs}'})
-                    note = (f'▶️ Продолжено в {datetime.now():%H:%M}, слой {self.state.get("layer_num")}' if gs == 'RUNNING'
-                            else f'❗️ Продолжить не вышло, состояние {gs}')
-                    try:
-                        key = 'caption' if 'caption' in msg or 'photo' in msg else 'text'
-                        tg_api('editMessageCaption' if key == 'caption' else 'editMessageText',
-                               {'chat_id': msg['chat']['id'], 'message_id': msg['message_id'],
-                                key: (msg.get(key) or '')[:900] + '\n\n' + note, 'reply_markup': {'inline_keyboard': []}})
-                    except Exception as e:
-                        log('не удалось дописать сообщение о паузе:', e); telegram(note)
+                        threading.Thread(target=run_cb, daemon=True).start()
+                    else:
+                        tg_api('answerCallbackQuery', {'callback_query_id': cq['id']})
             except Exception as e:
                 log('Telegram бот:', e); time.sleep(10)
 
@@ -602,6 +667,79 @@ class Watch:
                 if self.ui: self.ui.refresh_card()
             except Exception as e:
                 log('карточка:', e)
+
+    def ai_failure(self, error):
+        self.ai_fails += 1
+        limited = 'hit your usage limit' in str(error).lower()
+        if self.ai_issue or (not limited and self.ai_fails < 3): return
+        why = 'Лимит Codex исчерпан.' if limited else 'Codex не отвечает.'
+        self.ai_issue = f'{why} Автопауза недоступна.'
+        notify('⚠️ Кадры не проверяются', self.ai_issue + ' Сообщу, когда проверки возобновятся.')
+
+    def ai_success(self):
+        self.ai_fails = 0
+        if not self.ai_issue: return
+        self.ai_issue = None
+        note = 'Автопауза включена.' if CFG.get('auto_pause', True) else 'Автопауза выключена в настройках.'
+        notify('✅ Кадры снова проверяются', note)
+
+    def check_frame(self, current, control_id, sub, start, ref, ref_desc):
+        self.last_ai = time.time()
+        try:
+            okf = None
+            try:
+                with open(CONFIRMED) as f: okf = json.load(f)
+                if (not start or okf.get('start') != start or okf.get('subtask') != sub
+                        or not os.path.exists(okf['frame'])): okf = None
+            except (OSError, ValueError):
+                pass
+            hist = []
+            for h in self.ok_hist:
+                if h[2] == (sub, start) and os.path.exists(h[1]): hist.append(h)
+                else:
+                    try: os.remove(h[1])
+                    except OSError: pass
+            old = [h for h in hist if time.time() - h[0] >= 480]
+            prev = (old[-1][1], int((time.time() - old[-1][0]) // 60)) if old else None
+            v, r = ai_check(current, dict(self.state), ref, ref_desc, okf, prev=prev)
+            if control_id != self.control_id: return
+            if v == 'ok':
+                okp = os.path.join(FRAMES, f'ok_{int(time.time())}.jpg')
+                shutil.copyfile(current, okp)
+                hist.append((time.time(), okp, (sub, start)))
+                keep = hist[-6:]
+                for h in hist[:-6]:
+                    try: os.remove(h[1])
+                    except OSError: pass
+                self.ok_hist = keep
+            log('Codex:', v, '-', r)
+            with open(os.path.join(HERE, 'verdicts.log'), 'a') as out:
+                out.write(f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v}\t{r}\n')
+            if v not in ('fail', 'suspect'):
+                self.ai_success()
+            elif self.state.get('gcode_state') == 'RUNNING':
+                first = os.path.join(FRAMES, 'suspect_first.jpg')
+                shutil.copyfile(current, first)
+                time.sleep(45)
+                if control_id != self.control_id: return
+                try:
+                    second = save_frame(grab_frame(self.ip, self.code))
+                except Exception as e:
+                    log('кадр для перепроверки не получен:', e)
+                    self.last_ai = 0
+                    return
+                if control_id != self.control_id: return
+                v2, r2 = ai_check(second, dict(self.state), ref, ref_desc, okf, (first, r), 'medium', prev)
+                if control_id != self.control_id: return
+                self.ai_success()
+                log('Codex, перепроверка:', v2, '-', r2)
+                with open(os.path.join(HERE, 'verdicts.log'), 'a') as out:
+                    out.write(f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v2}\tперепроверка: {r2}\n')
+                if v2 == 'fail' and self.state.get('gcode_state') == 'RUNNING':
+                    self.pause(v2, r2, control_id, second)
+        except Exception as e:
+            log('проверка кадра не удалась:', e)
+            if control_id == self.control_id: self.ai_failure(e)
 
     def run(self):
         c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
@@ -615,7 +753,7 @@ class Watch:
         lost_since = None; restarted_flag = os.path.join(HERE, '.restarted')
         if os.path.exists(restarted_flag):
             os.remove(restarted_flag); log('перезапущен после потери связи')
-        fails = 0; ai_fails = 0; ref_for = None; ref = None; ref_desc = ''
+        fails = 0; ref_for = None; ref = None; ref_desc = ''
         while True:
             if c.is_connected():
                 lost_since = None
@@ -633,14 +771,18 @@ class Watch:
                 log('тихий перезапуск')
                 open(restarted_flag, 'w').close()
                 restart()
-            running = self.state.get('gcode_state') == 'RUNNING'
-            sub = self.state.get('subtask_name')
-            if running and sub and sub != ref_for:
-                ref_for = sub; ref, ref_desc = find_reference(sub)
+            with self.lock:
+                control_id = self.control_id
+                running = self.state.get('gcode_state') == 'RUNNING' and bool(control_id)
+                sub = self.state.get('subtask_name')
+                start = (self.job or {}).get('start')
+            if running and (sub, start) != ref_for:
+                ref_for = (sub, start)
+                ref, ref_desc = find_reference(sub) if sub else (None, '')
                 log('превью модели:', ref_desc or 'нет')
             if self.state.get('gcode_state') in ('RUNNING', 'PREPARE', 'PAUSE') or '--always' in sys.argv:
                 try:
-                    save_frame(grab_frame(self.ip, self.code)); fails = 0
+                    current = save_frame(grab_frame(self.ip, self.code)); fails = 0
                 except Exception as e:
                     fails += 1; log('кадр не получен:', e)
                     if fails >= 3 and getattr(e, 'errno', None) == 65 and self.can_restart():
@@ -649,57 +791,8 @@ class Watch:
                         open(restarted_flag, 'w').close()
                         restart()
                     if fails == 5 and running: notify('📷 Камера не отвечает', 'Кадры не проверяются, автопаузы нет. Сторож пробует переподключиться.')
-                if running and fails == 0 and time.time() - self.last_ai >= AI_EVERY:
-                    self.last_ai = time.time()
-                    try:
-                        okf = None
-                        try:
-                            okf = json.load(open(CONFIRMED))
-                            if okf.get('subtask') != sub or not os.path.exists(okf['frame']): okf = None
-                        except (OSError, ValueError):
-                            pass
-                        hist = [h for h in getattr(self, 'ok_hist', []) if h[2] == sub and os.path.exists(h[1])]
-                        old = [h for h in hist if time.time() - h[0] >= 480]
-                        prev = (old[-1][1], int((time.time() - old[-1][0]) // 60)) if old else None
-                        v, r = ai_check(os.path.join(FRAMES, 'latest.jpg'), dict(self.state), ref, ref_desc, okf,
-                                        prev=prev)
-                        if v == 'ok':
-                            okp = os.path.join(FRAMES, f'ok_{int(time.time())}.jpg')
-                            subprocess.run(['cp', os.path.join(FRAMES, 'latest.jpg'), okp])
-                            hist.append((time.time(), okp, sub))
-                            keep = hist[-6:]
-                            for h in hist[:-6]:
-                                try: os.remove(h[1])
-                                except OSError: pass
-                            self.ok_hist = keep
-                        log('Codex:', v, '-', r)
-                        if getattr(self, 'ai_alerted', False):
-                            self.ai_alerted = False; notify('✅ Кадры снова проверяются', 'Codex ответил, автопауза работает.')
-                        ai_fails = 0
-                        open(os.path.join(HERE, 'verdicts.log'), 'a').write(
-                            f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v}\t{r}\n')
-                        if v in ('fail', 'suspect') and self.state.get('gcode_state') == 'RUNNING':
-                            first = os.path.join(FRAMES, 'suspect_first.jpg')
-                            subprocess.run(['cp', os.path.join(FRAMES, 'latest.jpg'), first])
-                            time.sleep(45)
-                            try:
-                                save_frame(grab_frame(self.ip, self.code))
-                                v2, r2 = ai_check(os.path.join(FRAMES, 'latest.jpg'), dict(self.state), ref, ref_desc,
-                                                  okf, (first, r), 'medium', prev)
-                            except Exception as e:
-                                log('перепроверка не удалась, повторю на следующем кадре:', e)
-                                self.last_ai = 0; v2, r2 = 'unclear', ''
-                            log('Codex, перепроверка:', v2, '-', r2)
-                            open(os.path.join(HERE, 'verdicts.log'), 'a').write(
-                                f'{datetime.now():%Y-%m-%d %H:%M:%S}\t{v2}\tперепроверка: {r2}\n')
-                            if v2 == 'fail' and self.state.get('gcode_state') == 'RUNNING':
-                                self.pause(v2, r2)
-                    except Exception as e:
-                        ai_fails += 1; log('Codex не ответил:', e)
-                        if ai_fails == 3 and self.state.get('gcode_state') == 'RUNNING':
-                            why = 'не ответил за 4 минуты' if isinstance(e, subprocess.TimeoutExpired) else str(e)[:120]
-                            notify('⚠️ Кадры не проверяются', f'Codex {why}. Пока он молчит, автопаузы нет. Как ответит — напишу.')
-                            self.ai_alerted = True
+                if running and control_id == self.control_id and fails == 0 and time.time() - self.last_ai >= AI_EVERY:
+                    self.check_frame(current, control_id, sub, start, ref, ref_desc)
             if '--once' in sys.argv:
                 time.sleep(3); break
             time.sleep(FRAME_EVERY)

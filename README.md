@@ -24,7 +24,7 @@ The Telegram chat also holds a pinned card with the live print status and keeps 
  Bambu A1 ──(LAN: MQTT status, camera)──▶ monitor.py on the Mac ──▶ Telegram bot (card, alerts, buttons)
                                               │
                                               ├─ every 3 min: frame + model preview ──▶ Codex CLI ──▶ ok / suspect / fail
-                                              │                                         on suspect/fail ──▶ pause
+                                              │                                         suspect/fail ──▶ new frame ──▶ fail ──▶ pause
                                               └─ print finished ──▶ subtract grams from the spool
 ```
 
@@ -33,16 +33,18 @@ The Telegram chat also holds a pinned card with the live print status and keeps 
    This needs the printer in **LAN Only** mode with **Developer Mode** on.
 2. **Frame checks.** Every 3 minutes the watchdog sends the latest frame to [Codex CLI](https://github.com/openai/codex)
    together with a preview of the model from the 3mf file. The AI answers `ok`, `suspect`, `fail` or `unclear`
-   (can't see). On `suspect` or `fail` the watchdog pauses the print and sends the frame with
-   "▶️ Resume" and "⏹ Stop" buttons. If you press Resume, that frame is treated as normal from then on.
+   (can't see). After `suspect` or `fail` the watchdog waits 45 seconds and checks a new frame.
+   It pauses only if the second verdict is `fail`, the same print is still running and auto-pause is enabled.
+   Once the printer confirms the pause, the bot sends the frame with ▶️ Resume and ⏹ Stop buttons.
+   If you press Resume, the watchdog treats that frame as normal for the rest of this print.
 3. **Telegram.** A status card is pinned at the top of the chat and updates every minute. Alerts arrive there
    too: pause, error, print finished, "frames are not being checked" (for example, the Codex limit ran out).
 4. **Spools.** You keep a list of spools in the bot. When a print finishes, the watchdog reads the print weight
    from the sliced 3mf and subtracts it from the spool that is on the printer.
 5. **Self-recovery.** On macOS a long-running process sometimes loses its route to devices on the local network
    while the printer itself is fine. The watchdog notices (the printer has been silent too long, or the camera
-   returns "No route to host"), exits, and `run.sh` starts it again 30 seconds later. If a print finished in the
-   meantime, its usage is still recorded.
+   returns "No route to host"), exits, and `run.sh` starts it again 30 seconds later. Usage can be recovered
+   if the watchdog can match the completed print to the saved job after restarting.
 
 The watchdog **does not start** prints and leaves them alone unless something is wrong: the only thing it does
 on its own is pause on a failure. Resume or stop with the Telegram buttons.
@@ -136,10 +138,13 @@ Within half a minute a pinned card with the printer status appears in the bot. T
 - **The card** at the top of the chat: progress, time left and ETA, layer, temperatures, the last AI check, the
   spool and what is left on it including the current print. Buttons: 📷 Photo, ⏸ Pause (asks to confirm), 🧵 Spools.
 - **A pause from the watchdog**: you get the frame and ▶️ Resume / ⏹ Stop buttons. Look at the printer and decide.
+- **Expired buttons.** When the job changes, a pause ends or the printer reconnects, old controls expire.
+  Use `/status` to get a fresh card. If the printer has been silent for over a minute, the watchdog waits for
+  fresh status data before sending commands.
 - **Spools**: 🧵 Spools → the list with what's left. Tap a spool to put it on the printer, record its weight after
   weighing, or remove it. ➕ New spool walks you through type, colour (button, word or HEX), grams and name.
 - **Changing spools mid-print**: swap the spool, then press "Put on printer" on the new one. The print's usage is
-  split between the spools.
+  split between the spools based on progress. The statistics count this as a single print.
 - **Usage**: 📈 Usage → a table for 7/30/90/365 days.
 - **Ask in plain text**: "how long is left?", "is the spool enough?" — Codex answers.
 - Text commands also work: `/status`, `/photo`, `/spools`, `/add PLA 68724D 750 Name`,
@@ -191,13 +196,18 @@ The AI instructions (what counts as a failure) are in `prompt.txt`; adjust them 
 - **"принтер не найден в сети" (printer not found) in the log.** Make sure the printer is on and on the same
   network, put its IP in `config.json`. `run.sh` retries every 30 seconds.
 - **"ПРИНТЕР ОТКЛОНИЛ ПАУЗУ" (printer rejected the pause).** Developer Mode is off.
-- **"КАДРЫ НЕ ПРОВЕРЯЮТСЯ" (frames are not being checked).** Codex isn't answering, usually because the limit
-  ran out. The watchdog retries every 3 minutes and tells you when checks are back. There is no auto-pause
-  meanwhile.
+- **"Кадры не проверяются" (frames are not being checked).** The watchdog alerts you immediately when
+  Codex reports its usage limit, or after three consecutive failures for other errors. Auto-pause is
+  unavailable during the outage. The watchdog keeps retrying and tells you when checks resume.
 - **False pauses.** Lattice parts, supports and brims sometimes worry the AI. Press Resume: that frame becomes
   normal for this print. If it happens a lot, add explanations to `prompt.txt`.
 - **The access code changed** (can happen after a firmware update or toggling LAN Only). Update `printer.json`
   and restart the watchdog.
+
+## Offline tests
+
+Run `python3 -m unittest discover -s tests -v` from the project directory.
+The tests use temporary files and simulate the printer, Telegram and Codex.
 
 ## Files
 

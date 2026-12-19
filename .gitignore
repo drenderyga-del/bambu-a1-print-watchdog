@@ -12,6 +12,7 @@ verdicts.log
 monitor.log
 .answer.txt
 .verdict.json
+.verdict_*.json
 .card.json
 .job.json
 .job_split.json

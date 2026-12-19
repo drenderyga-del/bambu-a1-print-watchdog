@@ -35,15 +35,16 @@ function render(m){
  h+='<div class="g">'+rows.map(r=>'<i>'+r[0]+'</i><span>'+(r[0]=='Катушка'?r[1]:e(r[1]))+'</span>').join('')+'</div>';
  if(d.c)h+='<div class="ai">'+(AI[d.c[0]]||'❔')+' Codex '+e(d.c[1])+': '+e(d.c[2])+'</div>';
  let b='<button class="s" data-q="photo">📷 Фото</button>';
- if(ask)b='<button class="r" data-q="'+ask+'">Да, '+(ask=='pause'?'пауза':'стоп')+'</button><button class="s" data-q="no">Нет</button>';
- else if(s=='RUNNING')b+='<button class="r" data-a="pause">⏸ Пауза</button>';
- else if(s=='PAUSE')b+='<button class="k" data-q="resume">▶️ Дальше</button><button class="r" data-a="stop">⏹ Стоп</button>';
+ if(ask && ask.control!==d.control)ask=null;
+ if(ask)b='<button class="r" data-q="'+ask.command+':'+ask.control+'">Да, '+(ask.command=='pause'?'пауза':'стоп')+'</button><button class="s" data-q="no">Нет</button>';
+ else if(d.control&&s=='RUNNING')b+='<button class="r" data-a="pause">⏸ Пауза</button>';
+ else if(d.control&&s=='PAUSE')b+='<button class="k" data-q="resume:'+d.control+'">▶️ Дальше</button><button class="r" data-a="stop">⏹ Стоп</button>';
  h+='<div class="btns">'+b+'</div><div class="msg">'+e(m||(d.u?'обновлено '+d.u:''))+'</div>';
  document.getElementById('app').innerHTML=h;
 }
 document.addEventListener('click',ev=>{
  const t=ev.target.closest('button');if(!t)return;
- if(t.dataset.a){ask=t.dataset.a;W.HapticFeedback.impactOccurred('medium');return render()}
+ if(t.dataset.a){ask={command:t.dataset.a,control:D().control};W.HapticFeedback.impactOccurred('medium');return render()}
  const q=t.dataset.q;ask=null;if(q=='no')return render();
  render('…');
  W.request(q).then(a=>{W.HapticFeedback.notificationOccurred('success');render(a.result)},

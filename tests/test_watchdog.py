@@ -1,0 +1,288 @@
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bot_ui
+import filament
+import monitor
+
+
+class WatchdogTests(unittest.TestCase):
+    def mocked(self, obj, name, *args, **kwargs):
+        p = patch.object(obj, name, *args, **kwargs)
+        self.addCleanup(p.stop)
+        return p.start()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = root = Path(tmp.name)
+        for module, paths in (
+            (monitor, {'HERE': root, 'FRAMES': root, 'JOB_FILE': root / 'job.json',
+                       'CONFIRMED': root / 'confirmed.json'}),
+            (bot_ui, {'HERE': root, 'TG_FILE': root / 'tg.json', 'CARD_FILE': root / 'card.json'}),
+            (filament, {'SPOOLS': root / 'spools.json', 'USAGE': root / 'usage.jsonl',
+                        'SPLIT': root / 'split.json'}),
+        ):
+            for key, value in paths.items(): self.mocked(module, key, str(value))
+        (root / 'tg.json').write_text(json.dumps({'chat_id': 42, 'token': 'test'}))
+        self.mocked(monitor, 'creds', return_value=('test', 'test'))
+        self.mocked(monitor, 'find_ip', return_value='test.invalid')
+        self.mocked(monitor, 'log')
+        self.mocked(monitor, 'telegram')
+        self.notify = self.mocked(monitor, 'notify')
+        self.mocked(monitor, 'CFG', {'auto_pause': True})
+        self.sleep = self.mocked(monitor.time, 'sleep')
+        self.mocked(monitor, 'grab_frame', return_value=b'second')
+        self.mocked(monitor.threading, 'Thread')
+        self.w = monitor.Watch()
+        self.w.incident = Mock()
+        self.w.client = Mock()
+        self.w.client.publish.return_value.rc = monitor.mqtt.MQTT_ERR_SUCCESS
+        self.w.client.is_connected.return_value = True
+        self.w.job = {'task': 'box', 'pct': 25, 'done': False, 'grams': 100, 'start': '2026-01-01T10:00:00'}
+        self.ui = self.w.ui
+        self.ui.card = 10
+        self.ui.api = Mock(return_value={'ok': True})
+        self.ui.refresh_card = Mock()
+        self.report(gcode_state='RUNNING', subtask_name='box', mc_percent=25)
+
+    def report(self, **data):
+        msg = SimpleNamespace(payload=json.dumps({'print': data}))
+        self.w.on_message(self.w.client, None, msg)
+
+    def press(self, data, mid=10, chat=42):
+        self.ui.on_callback({'id': 'cb', 'data': data,
+                             'message': {'message_id': mid, 'chat': {'id': chat}, 'caption': 'Оповещение'}})
+
+    def test_old_confirmation_cannot_stop_another_pause_even_for_same_file(self):
+        self.report(gcode_state='PAUSE')
+        old = self.w.control_id
+        self.press('stop?:' + old, mid=33)
+        confirm, cancel = self.ui.api.call_args.args[1]['reply_markup']['inline_keyboard'][0]
+        self.assertEqual(confirm['callback_data'], 'stop!:' + old)
+        self.press(cancel['callback_data'], mid=33)
+        self.assertEqual(self.ui.card, 10)
+        self.assertEqual(self.ui.api.call_args.args[1]['reply_markup'], bot_ui.pause_keyboard(old))
+        self.report(gcode_state='RUNNING')
+        self.report(gcode_state='PAUSE')
+        self.assertNotEqual(self.w.control_id, old)
+        for action in [confirm['callback_data'], 'resume:' + old, 'resume', 'stop!', 'stop?']:
+            self.press(action, mid=33)
+        self.w.client.publish.assert_not_called()
+
+    def test_valid_pause_and_resume_with_alert(self):
+        old = self.w.control_id
+        self.report(mc_percent=26)
+        self.assertEqual(old, self.w.control_id)
+        self.press('pause?:' + old)
+        confirm = self.ui.api.call_args.args[1]['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        self.w.client.publish.assert_not_called()
+        self.sleep.side_effect = lambda _: self.report(gcode_state='PAUSE')
+        self.press(confirm)
+        self.assertEqual(json.loads(self.w.client.publish.call_args.args[1])['print']['command'], 'pause')
+        paused = self.w.control_id
+        self.sleep.side_effect = lambda _: self.report(gcode_state='RUNNING')
+        self.press('resume:' + paused, mid=33)
+        self.assertEqual(self.w.client.publish.call_count, 2)
+        self.assertEqual(json.loads(self.w.client.publish.call_args.args[1])['print']['command'], 'resume')
+        method, data = self.ui.api.call_args.args
+        self.assertEqual(method, 'editMessageCaption')
+        self.assertEqual(data['message_id'], 33)
+        self.assertIn('Продолжено', data['caption'])
+        self.assertEqual(self.ui.card, 10)
+        self.press('resume:' + paused)
+        self.assertEqual(self.w.client.publish.call_count, 2)
+
+    def test_duplicate_during_wait_and_wrong_state_do_not_publish(self):
+        token = self.w.control_id
+        self.press('resume:' + token)
+        self.press('stop!:' + token)
+        self.press('pause!:' + token, chat=999)
+        self.w.client.publish.assert_not_called()
+        self.assertIsNone(self.w.send_control('pause', token))
+        self.assertIsNotNone(self.w.send_control('pause', token))
+        self.w.client.publish.assert_called_once()
+
+    def test_disconnect_expired_telemetry_and_reconnect(self):
+        token = self.w.control_id
+        self.w.client.is_connected.return_value = False
+        self.press('pause!:' + token)
+        self.w.client.is_connected.return_value = True
+        self.w.report_at = time.monotonic() - 61
+        self.report(command='ack')
+        self.press('pause!:' + token)
+        self.w.client.publish.assert_not_called()
+        self.w.on_connect(self.w.client, None, None, 0)
+        self.w.client.publish.reset_mock()
+        self.report(mc_percent=30)
+        self.assertIsNone(self.w.control_id)
+        self.report(gcode_state='RUNNING')
+        self.assertNotEqual(self.w.control_id, token)
+        self.press('pause!:' + token)
+        self.w.client.publish.assert_not_called()
+
+    def test_widget_requires_current_card_chat_and_state(self):
+        self.ui.card_widget = True
+        q = {'id': 'w', 'message_id': 10, 'data': 'pause:' + self.w.control_id}
+        for change in [{}, {'chat': {'id': 999}}, {'chat': {'id': 42}, 'message_id': 99},
+                       {'chat': {'id': 42}, 'data': 'pause'}, {'chat': {'id': 42}, 'data': 'pause:old'}]:
+            self.ui.on_widget_query({**q, **change})
+        self.w.client.publish.assert_not_called()
+        self.sleep.side_effect = lambda _: self.report(gcode_state='PAUSE')
+        self.ui.on_widget_query({**q, 'chat': {'id': 42}})
+        self.w.client.publish.assert_called_once()
+
+    def test_timeout_leaves_resume_button_in_place(self):
+        self.report(gcode_state='PAUSE')
+        self.press('resume:' + self.w.control_id, mid=33)
+        self.assertEqual([c.args[0] for c in self.ui.api.call_args_list], ['answerCallbackQuery', 'sendMessage'])
+        self.assertIn('не подтвердил', self.ui.api.call_args.args[1]['text'])
+
+    def test_usage_limit_alert_and_recovery_are_sent_once(self):
+        for _ in range(4): self.w.ai_failure(RuntimeError("You've hit your usage limit. Try again later."))
+        self.notify.assert_called_once()
+        self.assertIn('Лимит', self.ui.card_html())
+        self.assertIn('Лимит', json.loads(self.ui.card_data())['c'][2])
+        monitor.CFG['auto_pause'] = False
+        self.w.ai_success()
+        self.w.ai_success()
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertIn('выключена', self.notify.call_args.args[1])
+        self.assertIsNone(self.w.ai_issue)
+
+    def test_transient_errors_keep_three_attempt_threshold(self):
+        for _ in range(2): self.w.ai_failure(TimeoutError())
+        self.notify.assert_not_called()
+        self.w.ai_failure(TimeoutError())
+        self.notify.assert_called_once()
+
+    def test_broken_resize_cannot_return_the_previous_photo(self):
+        latest = self.root / 'latest.jpg'
+        latest.write_bytes(b'old')
+        resize = self.mocked(monitor.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'sips'))
+        with self.assertRaises(subprocess.CalledProcessError): monitor.save_frame(b'bad')
+        self.assertTrue(resize.call_args.kwargs['check'])
+        self.assertEqual(latest.read_bytes(), b'old')
+
+    def check_frame(self, verdicts):
+        current = self.root / 'first.jpg'
+        current.write_bytes(b'first')
+        second = self.root / 'second.jpg'
+        second.write_bytes(b'second')
+        (self.root / 'latest.jpg').write_bytes(b'unrelated')
+        self.mocked(monitor, 'save_frame', return_value=str(second))
+        ai = self.mocked(monitor, 'ai_check', side_effect=verdicts)
+        self.w.check_frame(str(current), self.w.control_id, 'box', self.w.job['start'], None, '')
+        return ai
+
+    def test_new_task_during_recheck_discards_old_result(self):
+        def check(*args, **kwargs):
+            if kwargs: return 'suspect', 'first'
+            self.report(subtask_name='other')
+            return 'fail', 'second'
+        ai = self.check_frame(check)
+        self.assertEqual(ai.call_count, 2)
+        self.w.client.publish.assert_not_called()
+        self.assertNotIn('second', (self.root / 'verdicts.log').read_text())
+
+    def test_confirmed_fail_uses_exact_recheck_photo_and_new_pause_token(self):
+        def progress(seconds):
+            if seconds == 1: self.report(gcode_state='PAUSE')
+        self.sleep.side_effect = progress
+        ai = self.check_frame([('suspect', 'first'), ('fail', 'second')])
+        self.assertEqual(ai.call_count, 2)
+        self.assertEqual((self.root / 'suspect_first.jpg').read_bytes(), b'first')
+        self.w.client.publish.assert_called_once()
+        title, body, image, keyboard = self.notify.call_args.args
+        self.assertIn('поставил паузу', title)
+        self.assertEqual(Path(image).read_bytes(), b'second')
+        self.assertEqual(keyboard, bot_ui.pause_keyboard(self.w.control_id))
+        self.report(gcode_state='RUNNING')
+        self.assertEqual(json.loads(Path(monitor.CONFIRMED).read_text())['start'], self.w.job['start'])
+
+    def test_previous_run_of_same_file_is_not_a_reference(self):
+        old = self.root / 'old.jpg'
+        old.touch()
+        Path(monitor.CONFIRMED).write_text(json.dumps({'subtask': 'box', 'frame': str(old), 'start': 'yesterday'}))
+        self.w.ok_hist = [(time.time() - 500, str(old), ('box', 'yesterday'))]
+        ai = self.check_frame([('ok', 'clear')])
+        self.assertIsNone(ai.call_args.args[4])
+        self.assertIsNone(ai.call_args.kwargs['prev'])
+        self.assertEqual(Path(self.w.ok_hist[0][1]).read_bytes(), b'first')
+
+    def test_unconfirmed_failure_does_not_pause(self):
+        self.check_frame([('fail', 'first'), ('unclear', 'second')])
+        self.w.client.publish.assert_not_called()
+        self.notify.assert_not_called()
+
+    def test_failed_publish_warns_without_offering_resume(self):
+        self.w.client.publish.return_value.rc = monitor.mqtt.MQTT_ERR_NO_CONN
+        self.check_frame([('fail', 'first'), ('fail', 'second')])
+        self.assertIn('Не удалось', self.notify.call_args.args[0])
+        self.assertNotIn('Продолжить', self.notify.call_args.args[1])
+        self.assertIsNone(self.notify.call_args.args[3])
+
+    def test_warning_mode_never_publishes(self):
+        monitor.CFG['auto_pause'] = False
+        self.check_frame([('fail', 'first'), ('fail', 'second')])
+        self.w.client.publish.assert_not_called()
+        self.assertIsNone(self.notify.call_args.args[3])
+        self.assertNotIn('Продолжить', self.notify.call_args.args[1])
+
+    def test_valid_stop_requires_confirmation_and_preserves_pinned_card(self):
+        self.report(gcode_state='PAUSE')
+        token = self.w.control_id
+        self.press('stop?:' + token, mid=33)
+        self.w.client.publish.assert_not_called()
+        yes = self.ui.api.call_args.args[1]['reply_markup']['inline_keyboard'][0][0]
+        self.sleep.side_effect = lambda _: self.report(gcode_state='FAILED')
+        self.press(yes['callback_data'], mid=33)
+        self.w.client.publish.assert_called_once()
+        self.assertEqual(json.loads(self.w.client.publish.call_args.args[1])['print']['command'], 'stop')
+        self.assertEqual(self.ui.card, 10)
+        self.assertIn('остановлена', self.ui.api.call_args.args[1]['caption'])
+        self.assertEqual(filament.rows()[0]['used_g'], 25)
+
+    def test_stale_report_requests_full_status_before_enabling_buttons(self):
+        self.w.report_at = time.monotonic() - 61
+        old = self.w.control_id
+        self.report(nozzle_temper=204)
+        self.assertIsNone(self.w.control_id)
+        self.assertEqual(json.loads(self.w.client.publish.call_args.args[1])['pushing']['command'], 'pushall')
+        self.report(gcode_state='RUNNING')
+        self.assertNotEqual(self.w.control_id, old)
+        self.assertIsNotNone(self.w.control_id)
+
+    def test_card_refresh_replaces_expired_buttons_with_unchanged_text(self):
+        self.ui.rich = Mock(return_value={'ok': True})
+        self.ui.card_text = (self.ui.card_html(), 'old')
+        bot_ui.UI.refresh_card(self.ui)
+        self.ui.rich.assert_called_once()
+        kb = self.ui.rich.call_args.args[1]['inline_keyboard'][0]
+        self.assertIn('pause?:' + self.w.control_id, [x['callback_data'] for x in kb])
+        bot_ui.UI.refresh_card(self.ui)
+        self.ui.rich.assert_called_once()
+
+    def test_text_and_card_hide_previous_job_verdict(self):
+        log = self.root / 'verdicts.log'
+        log.write_text('2026-01-01 09:59:59\tfail\told reason\n')
+        self.assertNotIn('old reason', self.w.status_text())
+        self.assertNotIn('old reason', self.ui.card_html())
+        self.assertNotIn('old reason', self.ui.card_data())
+        log.write_text('2026-01-01 10:01:59\tok\tcurrent reason\n')
+        self.assertIn('current reason', self.w.status_text())
+        self.assertIn('current reason', self.ui.card_data())
+
+    def test_change_during_delay_cancels_recheck(self):
+        self.sleep.side_effect = lambda _: self.report(gcode_state='PAUSE')
+        ai = self.check_frame([('suspect', 'first')])
+        ai.assert_called_once()
+        self.w.client.publish.assert_not_called()
