@@ -1,14 +1,17 @@
-import html, json, os, re, threading, time, urllib.error, urllib.request
+import hashlib, html, json, os, re, secrets, threading, time, urllib.error, urllib.request
+from collections import Counter
 from datetime import datetime
-import filament
+from pathlib import Path
+
+import filament, panel_art, print_history
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TG_FILE = os.path.join(HERE, 'telegram.json')
 CARD_FILE = os.path.join(HERE, '.card.json')
 
-MENU = {'📊 Статус': '/status', '📷 Фото': '/photo', '🧵 Катушки': '/spools', '📈 Расход': '/stats'}
-MENU_KB = {'keyboard': [[{'text': '📊 Статус'}, {'text': '📷 Фото'}], [{'text': '🧵 Катушки'}, {'text': '📈 Расход'}]],
-           'resize_keyboard': True, 'is_persistent': True, 'input_field_placeholder': 'Вопрос про печать или кнопка'}
+MENU = {'📊 Статус': '/status', '📷 Фото': '/photo', '🧵 Катушки': '/spools', '📈 Расход': '/stats', '🗂 История': '/history', '＋ Катушка': '/add'}
+# Older keyboards keep sending their labels until explicitly dismissed.
+HIDE_KEYBOARD = {'remove_keyboard': True}
 
 TYPES = ['PLA Basic', 'PLA Matte', 'PLA Silk', 'PETG']
 COLORS = {'чёрный': '000000', 'белый': 'FFFFFF', 'серый': '8E9089', 'красный': 'C12E1F', 'оранжевый': 'FF6A13',
@@ -34,6 +37,7 @@ def dot(hexc):
            '🟢': (40, 170, 70), '🔵': (40, 110, 220), '🟣': (140, 70, 200), '🟤': (130, 80, 40)}
     gray = max(r, g, b) - min(r, g, b) < 30
     if gray: return '⚫' if r + g + b < 200 else ('⚪' if r + g + b > 560 else '🔘')
+    if g > r * 1.12 and g > b * 1.15: return '🟢'
     return min(pal, key=lambda k: sum((a - c) ** 2 for a, c in zip(pal[k], (r, g, b))))
 
 
@@ -55,13 +59,55 @@ def pause_keyboard(control_id):
                                  btn('⏹ Стоп', f'stop?:{control_id}', 'danger')]]}
 
 
+def number(value, allow_zero=False):
+    match = re.fullmatch(r'\s*(\d{1,7}(?:[.,]\d{1,3})?)\s*г?\s*', str(value))
+    if not match: raise ValueError('Напишите число, например 430.')
+    value = float(match[1].replace(',', '.'))
+    if not value and not allow_zero: raise ValueError('Нужно число больше нуля.')
+    return value
+
+
+def short(text, n):
+    return text[:n-1] + '…' if len(text) > n else text
+
+
+def spool_label(sp):
+    if sp.get('name'): return short(sp['name'], 21)
+    color = next((name for name, code in COLORS.items() if code == sp['color']), '#' + sp['color'])
+    return short(f"{sp['type']} · {color}", 21)
+
+
+def history_key(row):
+    if row.get('print_id'): return row['print_id']
+    return hashlib.blake2s((row['ts'] + row['task']).encode(), digest_size=9).hexdigest()
+
+
+def duration(minutes):
+    minutes = int(minutes or 0)
+    return f'{minutes//60} ч {minutes%60:02d} мин' if minutes >= 60 else f'{minutes} мин'
+
+
+def pages(action, page, count, size):
+    buttons = []
+    if page > 0: buttons.append(btn('← Назад', f'{action}:{page-1}'))
+    if (page+1)*size < count: buttons.append(btn('Дальше →', f'{action}:{page+1}'))
+    return [buttons] if buttons else []
+
+
+def color_rows(action):
+    colors = [btn(f'{dot(c)} {n}', f'{action}:{c}') for n, c in COLORS.items()]
+    return [colors[i:i+2] for i in range(0, len(colors), 2)]
+
+
 class UI:
     def __init__(self, watch, log, telegram):
         self.w = watch; self.log = log; self.telegram = telegram
         with open(TG_FILE) as f: self.tg = json.load(f)
         self.chat = self.tg['chat_id']
         self.wiz = None
-        self.card_widget = False; self.spools_mid = None
+        self.form_lock = threading.RLock()
+        self.card_widget = False
+        self.photos = set()
         self.card = self._load_card()
         self.card_text = None; self.card_lock = threading.Lock()
 
@@ -81,18 +127,56 @@ class UI:
         except Exception as e:
             self.log('Telegram', method, ':', e); return {'ok': False, 'description': str(e)}
 
-    def rich(self, html_body, kb=None, plain=None, edit=None):
-        d = {'chat_id': self.chat, 'rich_message': {'html': html_body}}
-        if kb is not None: d['reply_markup'] = kb
+    def media_api(self, image, caption, keyboard, edit):
+        boundary = secrets.token_hex(16)
+        fields = {'chat_id': str(self.chat), 'reply_markup': json.dumps(keyboard)}
+        method = 'editMessageMedia' if edit else 'sendPhoto'
         if edit:
-            r = self.api('editMessageText', {**d, 'message_id': edit})
+            fields.update(message_id=str(edit), media=json.dumps({'type': 'photo', 'media': 'attach://photo',
+                                                                'caption': caption, 'parse_mode': 'HTML'}))
         else:
-            r = self.api('sendRichMessage', d)
-        if r.get('ok') or 'not modified' in r.get('description', ''): return r
-        txt = plain or re.sub(r'<[^>]+>', ' ', html_body)
-        d = {'chat_id': self.chat, 'text': txt[:4000]}
-        if kb is not None: d['reply_markup'] = kb
-        return self.api('editMessageText', {**d, 'message_id': edit}) if edit else self.api('sendMessage', d)
+            fields.update(caption=caption, parse_mode='HTML')
+        parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                 for k, v in fields.items()]
+        parts += [f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="panel.jpg"\r\n'
+                  f'Content-Type: image/jpeg\r\n\r\n'.encode(), image, f'\r\n--{boundary}--\r\n'.encode()]
+        req = urllib.request.Request(f'https://api.telegram.org/bot{self.tg["token"]}/{method}', b''.join(parts),
+                                     {'Content-Type': 'multipart/form-data; boundary=' + boundary})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response: return json.load(response)
+        except urllib.error.HTTPError as e:
+            with e:
+                try: return json.loads(e.read())
+                except ValueError: return {'ok': False, 'error_code': e.code}
+        except (OSError, ValueError) as e:
+            self.log('Telegram', method, type(e).__name__)
+            return {'ok': False, 'description': 'Нет ответа Telegram'}
+
+    def rich(self, html_body, kb=None, plain=None, edit=None, picture=None, caption=None):
+        kb = kb or {'inline_keyboard': []}
+        if picture:
+            try: image = picture()
+            except (ValueError, OSError, TypeError, AttributeError) as e:
+                self.log('Иллюстрация недоступна', type(e).__name__)
+                image = None
+            if image:
+                r = self.media_api(image, html_body if caption is None else caption, kb, edit)
+                if r.get('ok'):
+                    self.photos.add(edit or r['result']['message_id'])
+                    return r
+                if r.get('error_code') != 400 or 'not modified' in r.get('description', ''): return r
+        media = edit in self.photos
+        data = {'chat_id': self.chat, 'reply_markup': kb, 'parse_mode': 'HTML'}
+        key = 'caption' if media else 'text'
+        data[key] = html_body
+        if edit: data['message_id'] = edit
+        method = ('editMessageCaption' if media else 'editMessageText') if edit else 'sendMessage'
+        r = self.api(method, data)
+        if not r.get('ok') and r.get('error_code') == 400 and 'parse' in r.get('description', '').lower():
+            data.pop('parse_mode')
+            data[key] = (plain or html.unescape(re.sub('<[^>]+>', '', html_body)))[:1000 if media else 4000]
+            return self.api(method, data)
+        return r
 
     def text(self, t, kb=None):
         d = {'chat_id': self.chat, 'text': t}
@@ -103,20 +187,6 @@ class UI:
         d = {'callback_query_id': cq['id']}
         if t: d['text'] = t; d['show_alert'] = alert
         self.api('answerCallbackQuery', d)
-
-    def widget(self, name, data):
-        try:
-            htm = open(os.path.join(HERE, 'widgets', name + '.html')).read()
-        except OSError:
-            return None
-        if time.time() < getattr(self, 'widget_off_until', 0): return None
-        r = self.api('sendWidget', {'chat_id': self.chat, 'html': htm, 'chat_data': data, 'allow_queries': True})
-        if 'NOT_ALLOWED' in (r.get('description') or ''): self.widget_off_until = time.time() + 86400
-        return r['result']['message_id'] if r.get('ok') else None
-
-    def widget_data(self, mid, data):
-        r = self.api('editMessageWidgetData', {'chat_id': self.chat, 'message_id': mid, 'chat_data': data})
-        return r.get('ok') or 'not modified' in r.get('description', '')
 
     @staticmethod
     def fit(obj, shrink):
@@ -152,16 +222,6 @@ class UI:
             d['n'] = d['n'][:n * 2]; return d
         return self.fit(d, shrink)
 
-    def spools_data(self):
-        d = filament.load(); a = filament.active(d, self.w.state.get('vt_tray'))
-        o = {'a': a and a['id'], 's': [[s['id'], s['name'] or s['type'], s['color'], round(max(s['remaining_g'], 0)),
-                                       s['type']] for s in d['spools']]}
-        return self.fit(o, lambda o, n: {'a': o['a'], 's': [[x[0], x[1][:n]] + x[2:] for x in o['s']]})
-
-    def sync_spools(self):
-        if self.spools_mid: self.widget_data(self.spools_mid, self.spools_data())
-        self.card_text = None; self.refresh_card()
-
     def on_widget_query(self, q):
         data = q.get('data') or ''; mid = q.get('message_id'); qid = q['id']
         ans = lambda t: self.api('answerWidgetQuery', {'widget_query_id': qid, 'data': t[:300]})
@@ -174,33 +234,10 @@ class UI:
         if command in ('pause', 'resume', 'stop'):
             if not self.card_widget or not mid or mid != self.card: return ans('Откройте /status.')
             return self.run_control(command, control_id, ans)
-        d = filament.load(); k, _, rest = data.partition(':')
-        if k == 'add':
-            t, c, g = (rest.split('|') + ['', '', ''])[:3]
-            if not (t and re.fullmatch(r'[0-9A-Fa-f]{6}', c) and g.isdigit()): return ans('не хватает данных')
-            name = next((n for n, h in COLORS.items() if h == c.upper()), '')
-            sid = filament.add(t, c, float(g), f'{t} {name}'.strip())
-            self.widget_data(mid, self.spools_data()); ans(f'добавлена #{sid}')
-            self.wiz = {'step': 'rename', 'id': sid}
-            self.text(f'Катушка #{sid} добавлена. Как её назвать? Напиши название или /skip.',
-                      {'force_reply': True, 'input_field_placeholder': 'например Blueberry'})
-            return self.sync_spools()
-        sp = filament.get(d, rest.split(':')[0])
-        if not sp: return ans('нет такой катушки')
-        if k == 'use':
-            filament.switch(d, sp['id'], *self.printing()); msg = 'теперь на принтере'
-        elif k == 'w':
-            sp['remaining_g'] = float(rest.split(':')[1]); msg = f'записала {sp["remaining_g"]:.0f} г'
-        elif k == 'del':
-            d['spools'].remove(sp); msg = 'убрала'
-            if d.get('active') == sp['id']: d['active'] = None
-        else:
-            return ans('?')
-        filament.save(d); self.widget_data(mid, self.spools_data()); ans(msg)
-        if mid != self.spools_mid: self.spools_mid = mid
-        self.sync_spools()
+        return ans('Откройте /spools.')
 
     def ai_status(self, gs):
+        if self.w.reviewing: return "🔎 Идёт независимая перепроверка"
         if gs == 'RUNNING' and self.w.ai_issue: return '⚠️ ' + self.w.ai_issue
         last = self.w.last_verdict()
         if not last: return '⏳ эту печать ещё не проверял'
@@ -218,165 +255,249 @@ class UI:
 
     def left(self, sp):
         task, pct = self.printing(); g = self.w.job and self.w.job.get('grams')
-        if not task or not g or (self.w.job or {}).get('done'): return sp['remaining_g']
-        return sp['remaining_g'] - filament.used_now(task, g, pct, sp['id'])
+        if not task or not g or (self.w.job or {}).get('done'): return max(0, sp['remaining_g'])
+        return filament.live_left(sp, task, g, pct)
 
     def setup(self):
-        if not self.card: threading.Thread(target=self.send_card, daemon=True).start()
+        if not self.card or self.card_widget: threading.Thread(target=self.send_card, daemon=True).start()
         self.api('setMyCommands', {'commands': [
             {'command': 'status', 'description': 'карточка печати'},
             {'command': 'photo', 'description': 'фото стола сейчас'},
-            {'command': 'spools', 'description': 'катушки и остатки'},
+            {'command': 'spools', 'description': 'взвесить или сменить катушку'},
+            {'command': 'stock', 'description': 'все катушки и настройки'},
             {'command': 'add', 'description': 'добавить катушку'},
-            {'command': 'stats', 'description': 'расход филамента'},
+            {'command': 'stats', 'description': 'расход и стоимость'},
+            {'command': 'history', 'description': 'прошлые печати и фото'},
+            {'command': 'price', 'description': 'цена катушки'},
             {'command': 'help', 'description': 'что умею'}]})
 
     def _load_card(self):
         try:
             with open(CARD_FILE) as f: c = json.load(f)
+            if c.get('media'): self.photos.add(c['id'])
             self.card_widget = c.get('widget', False); return c.get('id')
         except (OSError, ValueError):
             return None
 
+    def status_info(self):
+        st = dict(self.w.state)
+        gs = st.get('gcode_state')
+        active = gs in ('RUNNING', 'PREPARE', 'PAUSE')
+        rem = st.get('mc_remaining_time')
+        remain = duration(rem) if rem is not None and rem > 0 else 'Расчёт времени'
+        if gs == 'PAUSE': end = 'Печать приостановлена'
+        elif active and rem: end = 'До ' + datetime.fromtimestamp(time.time() + rem * 60).strftime('%H:%M')
+        elif active: end = 'Уточняю время'
+        else: end = 'Обновлено в ' + ((st.get('updated') or '')[11:16] or '—')
+        layer = f"Слой {st.get('layer_num') or 0} из {st.get('total_layer_num') or '—'}" if active else ''
+        pct = 100 if gs == 'FINISH' else int(st.get('mc_percent') or 0) if active or gs == 'FAILED' else 0
+        name = st.get('subtask_name') if active or gs in ('FINISH', 'FAILED') else 'Сторож печати'
+        return gs, name, pct, remain, end, layer
+
     def card_html(self):
-        st = self.w.state; gs = st.get('gcode_state') or '?'
-        names = {'RUNNING': 'печатает', 'PAUSE': 'на паузе', 'PREPARE': 'готовится', 'FINISH': 'готово',
-                 'FAILED': 'остановлена', 'IDLE': 'свободен'}
-        h = []
-        if gs in ('RUNNING', 'PAUSE', 'PREPARE'):
-            pct = st.get('mc_percent') or 0; rem = st.get('mc_remaining_time') or 0
-            end = datetime.fromtimestamp(time.time() + rem * 60).strftime('%H:%M')
-            bar = '▰' * round(pct / 10) + '▱' * (10 - round(pct / 10))
-            icon = {'PAUSE': '⏸', 'PREPARE': '⏳'}.get(gs, '🖨')
-            left = f'{rem // 60} ч {rem % 60:02d} мин' if rem >= 60 else f'{rem} мин'
-            h.append(f'<h3>{icon} {pct}% · ещё {left} · до {end}</h3>')
-            h.append(f'<p><b>{bar}</b>  {names.get(gs, gs)}</p><p>{esc(st.get("subtask_name") or "")}</p>')
-            rows = [('Слой', f'{st.get("layer_num")} / {st.get("total_layer_num")}'),
-                    ('Сопло / стол', f'{st.get("nozzle_temper", 0):.0f}° / {st.get("bed_temper", 0):.0f}°')]
-            g = self.w.job and self.w.job.get('grams')
-            if g: rows.append(('Пластик', f'~{g * pct / 100:.0f} из {g:.0f} г'))
-        else:
-            icon = {'FINISH': '✅', 'FAILED': '⛔️'}.get(gs, '💤')
-            done = f' · {esc(st.get("subtask_name") or "")}' if gs in ('FINISH', 'FAILED') else ''
-            h.append(f'<h3>{icon} Готово{done}</h3>' if gs == 'FINISH' else
-                     f'<h3>{icon} Печать остановлена{done}</h3>' if gs == 'FAILED' else f'<h3>{icon} Принтер свободен</h3>')
-            rows = []
-        if gs in ('RUNNING', 'PAUSE', 'PREPARE'): rows.append(('Codex', self.ai_status(gs)))
+        st = self.w.state
+        gs, name, pct, remain, end, layer = self.status_info()
+        active = gs in ('RUNNING', 'PREPARE', 'PAUSE')
+        title = {'RUNNING': 'Печать', 'PAUSE': 'Пауза', 'PREPARE': 'Подготовка', 'FINISH': 'Готово',
+                 'FAILED': 'Остановлено', 'IDLE': 'Принтер свободен'}.get(gs, 'Жду данные принтера')
+        rows = [f'<b>{title} · {esc((name or "A1")[:100])}</b>']
+        if active:
+            rows.append(f'{pct}%  ·  {remain}  ·  {layer}')
+            rows.append(f"Сопло {st.get('nozzle_temper', 0):.0f}°   ·   Стол {st.get('bed_temper', 0):.0f}°")
         sp = filament.active(filament.load(), st.get('vt_tray'))
-        rows.append(('Катушка', f'{dot(sp["color"])} {sp["name"] or sp["type"]}, ~{max(self.left(sp), 0):.0f} г'
-                     if sp else 'не выбрана'))
-        h.append('<table compact>' + ''.join(f'<tr><td><b>{esc(a)}</b></td><td>{esc(b)}</td></tr>' for a, b in rows)
-                 + '</table>')
-        upd = st.get('updated', '')
-        h.append(f'<footer>обновлено {upd[11:16] or "—"}</footer>')
-        return ''.join(h)
+        if sp:
+            rows.append(f'\n{dot(sp["color"])} <b>{esc(sp["name"] or sp["type"])}</b> · ~{self.left(sp):.0f} г')
+            supply = self.w.supply()
+            if supply:
+                missing = supply['deficit_g']
+                if missing: rows.append(f'⚠️ Не хватит ~{missing:.0f} г. Подготовьте замену.')
+                else: rows.append(f'До конца нужно ~{supply["need_g"]:.0f} г')
+        else: rows.append('\nКатушка не выбрана')
+        if active: rows.append('\n' + esc(self.ai_status(gs)[:280]))
+        return '\n'.join(rows)
 
     def card_kb(self, control_id):
         gs = self.w.state.get('gcode_state')
-        row = [btn('📷 Фото', 'photo', 'primary')]
-        if control_id and gs == 'RUNNING': row.append(btn('⏸ Пауза', f'pause?:{control_id}', 'danger'))
-        if control_id and gs == 'PAUSE': row += pause_keyboard(control_id)['inline_keyboard'][0]
-        return {'inline_keyboard': [row + [btn('🧵 Катушки', 'spools+')]]}
+        row = [btn('Фото', 'photo')]
+        if control_id and gs == 'RUNNING':
+            row.append(btn('Пауза', f'pause?:{control_id}'))
+        else:
+            row.append(btn('Катушки', 'spools+'))
+        rows = [row]
+        if control_id and gs == 'PAUSE': rows += pause_keyboard(control_id)['inline_keyboard']
+        return {'inline_keyboard': rows}
+
+    def render_card(self, edit=None):
+        token = self.w.control_id
+        info = self.status_info()
+        body = self.card_html()
+        key = (body, token, info)
+        if edit and self.card_text == key: return None
+        caption = body.split('\n', 2)[-1] if info[0] in ('RUNNING', 'PAUSE', 'PREPARE') else body
+        result = self.rich(body, self.card_kb(token), plain=self.w.status_text(), edit=edit,
+                           picture=lambda: panel_art.status_card(*info), caption=caption)
+        if result.get('ok') or 'not modified' in result.get('description', ''):
+            self.card_text = key
+        return result
 
     def send_card(self):
         with self.card_lock:
-            if self.card and not self.card_widget: self.api('editMessageReplyMarkup', {'chat_id': self.chat, 'message_id': self.card,
-                                                               'reply_markup': {'inline_keyboard': []}})
-            body = self.card_data()
-            mid = self.widget('card', body); self.card_widget = bool(mid)
-            if not mid:
-                control_id = self.w.control_id
-                body = self.card_html()
-                r = self.rich(body, self.card_kb(control_id), plain=self.w.status_text())
-                body = (body, control_id)
-                mid = r.get('ok') and r['result']['message_id']
-            if mid:
-                if self.card: self.api('unpinChatMessage', {'chat_id': self.chat, 'message_id': self.card})
-                self.card = mid; self.card_text = body
-                with open(CARD_FILE, 'w') as f: json.dump({'id': self.card, 'widget': self.card_widget}, f)
-                self.api('pinChatMessage', {'chat_id': self.chat, 'message_id': mid, 'disable_notification': True})
+            r = self.render_card()
+            if not r.get('ok'): return
+            mid = r['result']['message_id']
+            old = self.card
+            if old and not self.card_widget:
+                self.api('editMessageReplyMarkup', {'chat_id': self.chat, 'message_id': old,
+                                                     'reply_markup': {'inline_keyboard': []}})
+            self.card = mid
+            self.card_widget = False
+            with open(CARD_FILE, 'w') as f: json.dump({'id': mid, 'media': mid in self.photos}, f)
+            self.api('pinChatMessage', {'chat_id': self.chat, 'message_id': mid, 'disable_notification': True})
+            if old: self.api('unpinChatMessage', {'chat_id': self.chat, 'message_id': old})
 
     def refresh_card(self):
         if not self.card: return
         with self.card_lock:
-            if self.card_widget:
-                body = self.card_data()
-                if body != self.card_text and self.widget_data(self.card, body): self.card_text = body
-                return
-            control_id = self.w.control_id
-            body = self.card_html()
-            if (body, control_id) == self.card_text: return
-            r = self.rich(body, self.card_kb(control_id), plain=self.w.status_text(), edit=self.card)
-            if r.get('ok') or 'not modified' in r.get('description', ''):
-                self.card_text = (body, control_id)
-            elif 'not found' in r.get('description', '') or "can't be edited" in r.get('description', ''):
+            r = self.render_card(edit=self.card)
+            if r and not r.get('ok') and any(x in r.get('description', '') for x in ('not found', "can't be edited")):
                 self.card = None
-
-    def spools_html(self):
-        d = filament.load(); a = filament.active(d, self.w.state.get('vt_tray'))
-        if not d['spools']:
-            return '<h3>🧵 Катушки</h3><p>Пока пусто. Нажми «Новая катушка».</p>'
-        rows = ''.join(
-            f'<tr><td>{dot(s["color"])} {"<b>" if a and s["id"] == a["id"] else ""}{esc(s["name"] or s["type"])}'
-            f'{" ▶" if a and s["id"] == a["id"] else ""}{"</b>" if a and s["id"] == a["id"] else ""}</td>'
-            f'<td>{esc(s["type"])}</td><td align="right">{max(s["remaining_g"], 0):.0f} г'
-            f'{" ⚠️" if s["remaining_g"] < filament.LOW_G else ""}</td></tr>' for s in d['spools'])
-        return ('<h3>🧵 Катушки</h3><table striped compact><tr><th>Катушка</th><th>Тип</th><th>Осталось</th></tr>'
-                + rows + '</table><footer>▶ — стоит на принтере. Нажми на катушку, чтобы поставить, взвесить или убрать.</footer>')
-
-    def spools_kb(self):
-        d = filament.load()
-        kb = [[btn(f'{dot(s["color"])} {s["name"] or s["type"]} · {max(s["remaining_g"], 0):.0f} г', f'sp:{s["id"]}')]
-              for s in d['spools']]
-        kb.append([btn('➕ Новая катушка', 'add', 'primary'), btn('📈 Расход', 'stats')])
-        return {'inline_keyboard': kb}
+        if not self.card: self.send_card()
 
     def show_spools(self, edit=None):
-        if not edit:
-            mid = self.widget('spools', self.spools_data())
-            if mid: self.spools_mid = mid; return
-        self.rich(self.spools_html(), self.spools_kb(), plain=filament.spools_text(self.w.state.get('vt_tray')),
-                  edit=edit)
+        self.wiz = None
+        db = filament.load()
+        active = filament.active(db, self.w.state.get('vt_tray'))
+        if not active:
+            # Don't leave a deleted spool's photo above a new list.
+            if edit in self.photos:
+                self.api('editMessageReplyMarkup', {'chat_id': self.chat, 'message_id': edit,
+                                                    'reply_markup': {'inline_keyboard': []}})
+                edit = None
+            return self.show_stock(edit, choose=True)
+        left = self.left(active)
+        spare = [sp for sp in db['spools'] if sp != active]
+        weight = sum(max(0, self.left(sp)) for sp in spare)
+        amount = f'{weight / 1000:.2f} кг'.replace('.', ',') if weight >= 1000 else f'{weight:.0f} г'
+        summary = f'В запасе <b>{len(spare)} шт.</b> · {amount}' if spare else 'Других катушек пока нет.'
+        body = (f'<b>{esc(active["name"] or active["type"])}</b> · {left:.0f} г\n'
+                f'{esc(active["type"])} · на принтере\n\n{summary}')
+        row = [btn('Взвесить', f'weigh:{active["id"]}'), btn('Сменить', 'pick:0')]
+        return self.rich(body, {'inline_keyboard': [row]}, edit=edit, caption=summary,
+                         picture=lambda: panel_art.spool_card(active, left, True))
 
-    def spool_view(self, sid, edit):
-        d = filament.load(); s = filament.get(d, sid)
-        if not s: return self.show_spools(edit)
-        on = d.get('active') == s['id']
-        body = (f'<h3>{dot(s["color"])} {esc(s["name"] or s["type"])}</h3><table compact>'
-                f'<tr><td><b>Тип</b></td><td>{esc(s["type"])}</td></tr>'
-                f'<tr><td><b>Цвет</b></td><td>#{esc(s["color"])}</td></tr>'
-                f'<tr><td><b>Осталось</b></td><td>~{max(s["remaining_g"], 0):.0f} г</td></tr>'
-                f'<tr><td><b>Добавлена</b></td><td>{esc(s.get("added", "")[:10])}</td></tr></table>'
-                + ('<p>▶ Сейчас на принтере</p>' if on else ''))
-        kb = [[btn('▶️ Поставить на принтер', f'use:{sid}', 'success')] if not on else [],
-              [btn('⚖️ Взвесила', f'weigh:{sid}'), btn('🗑 Убрать', f'del?:{sid}', 'danger')],
-              [btn('← Все катушки', 'spools')]]
-        self.rich(body, {'inline_keyboard': [r for r in kb if r]}, plain=filament.label(s), edit=edit)
+    def show_stock(self, edit=None, page=0, choose=False):
+        self.wiz = None
+        db = filament.load()
+        active = filament.active(db, self.w.state.get('vt_tray'))
+        items = [s for s in db['spools'] if s != active]
+        if active and not choose: items.insert(0, active)
+        page = min(max(0, page), max(0, (len(items)-1)//5))
+        title = 'Какую катушку установили?' if choose else 'Все катушки'
+        if not items: title = 'Добавьте новую катушку' if active else 'Добавьте первую катушку'
+        rows = []
+        names = Counter(spool_label(sp) for sp in db['spools'])
+        for sp in items[page*5:page*5+5]:
+            prefix = '✓ ' if sp == active else ''
+            name = spool_label(sp)
+            if names[name] > 1: prefix += f"№{sp['id']} "
+            label = f'{prefix}{name} · {self.left(sp):.0f} г'
+            rows.append([btn(label, f'{"use" if choose else "sp"}:{sp["id"]}')])
+        rows += pages('pick' if choose else 'list', page, len(items), 5)
+        actions = [btn('＋ Новая', 'add')]
+        if active: actions.insert(0, btn('← К катушке', 'spools'))
+        rows.append(actions)
+        return self.rich(f'<b>{title}</b>', {'inline_keyboard': rows}, edit=edit)
+
+    def spool_view(self, sid, edit=None):
+        self.wiz = None
+        db = filament.load()
+        sp = filament.get(db, sid)
+        if not sp: return self.show_spools(edit)
+        on = filament.active(db, self.w.state.get('vt_tray')) == sp
+        left = self.left(sp)
+        lines = [f'<b>{esc(sp["name"] or sp["type"])}</b> · {left:.0f} г',
+                 f'{esc(sp["type"])}  ·  #{esc(sp["color"])}  ·  {"на принтере" if on else "в запасе"}']
+        if sp.get('price_rub') is not None and sp.get('net_g'):
+            lines.append(f'{sp["price_rub"]/sp["net_g"]:.2f} ₽/г  ·  в остатке ~{left*sp["price_rub"]/sp["net_g"]:.0f} ₽')
+        else: lines.append('Укажите цену для расчёта расходов.')
+        rows = [[btn('Взвесить', f'weigh:{sid}'), btn('Цена', f'price:{sid}')],
+                [btn('Название', f'rename:{sid}'), btn('Цвет', f'recolor:{sid}')],
+                [btn('＋ Такая же', f'clone:{sid}'), btn('Удалить', f'del?:{sid}')],
+                [btn('← Все катушки', 'list:0')]]
+        if not on: rows.insert(0, [btn('Поставить на принтер', f'use:{sid}')])
+        self.rich('\n'.join(lines), {'inline_keyboard': rows}, edit=edit,
+                  picture=lambda: panel_art.spool_card(sp, left, on), caption=lines[-1])
+
+    def change(self, action, sid, mid):
+        db = filament.load()
+        sp = filament.get(db, sid)
+        if not sp: return self.show_spools(mid)
+        self.wiz = {'step': action, 'id': sp['id'], 'mid': mid}
+        hints = {'weigh': 'Напишите вес пластика без пустой катушки в граммах, например <b>430</b>.',
+                 'price': 'Напишите цену в ₽ за 1 кг, например <b>1490</b>. Для другой массы укажите цену и вес в граммах, например <b>990 / 750</b>.',
+                 'rename': 'Напишите новое название катушки.',
+                 'recolor': 'Напишите цвет или HEX, например <b>83BD45</b>.'}
+        rows = color_rows('editcolor') if action == 'recolor' else []
+        on = filament.active(db, self.w.state.get('vt_tray')) == sp
+        rows.append([btn('Отмена', 'spools' if action == 'weigh' and on else f'sp:{sid}')])
+        self.rich(f'<b>{esc(sp["name"] or sp["type"])}</b>\n\n{hints[action]}', {'inline_keyboard': rows}, edit=mid)
+
+    def changed(self):
+        self.w.check_supply()
+        self.card_text = None
+        self.refresh_card()
+
+    def apply_change(self, value):
+        z = self.wiz
+        action, sid, mid = z['step'], z['id'], z['mid']
+        with self.w.lock:
+            db = filament.load()
+            sp = filament.get(db, sid)
+            if not sp: raise ValueError('Катушка больше не найдена. Откройте /spools.')
+            if action == 'weigh':
+                task, pct = self.printing()
+                filament.weigh(sid, number(value, allow_zero=True), task, pct, (self.w.job or {}).get('grams'))
+            elif action == 'price':
+                m = re.fullmatch(r'\s*(\d+(?:[.,]\d+)?)\s*₽?(?:\s*(?:/|за|\s)\s*(\d+(?:[.,]\d+)?)\s*г?)?\s*', value)
+                if not m: raise ValueError('Укажите цену за 1 кг или цену и массу, например 990 / 750.')
+                filament.set_price(sid, number(m[1], True), number(m[2] or '1000'))
+            elif action == 'rename':
+                if not value.strip(): raise ValueError('Напишите название.')
+                sp['name'] = value.strip()[:60]
+                filament.save(db)
+            elif action == 'recolor':
+                color = color_from_text(value)
+                if not color: raise ValueError('Нужен цвет или код из шести символов, например 83BD45.')
+                sp['color'] = color
+                filament.save(db)
+        if action == 'weigh' and filament.active(db, self.w.state.get('vt_tray')) == sp:
+            self.show_spools(mid)
+        else:
+            self.spool_view(sid, mid)
+        self.changed()
 
     def wiz_step(self, edit=None):
         z = self.wiz; s = z['step']
-        got = ''.join(f'<p>{k}: <b>{esc(v)}</b></p>' for k, v in
+        got = ''.join(f'{k} · <b>{esc(v)}</b>\n' for k, v in
                       (('Тип', z.get('type')), ('Цвет', z.get('color') and f'{dot(z["color"])} #{z["color"]}'),
                        ('Осталось', z.get('grams') and f'{z["grams"]:.0f} г')) if v)
-        cancel = [btn('✖️ Отмена', 'wz:cancel')]
+        cancel = [btn('Отмена', 'wz:cancel')]
         if s == 'type':
             q = 'Какой пластик? Кнопкой или напиши словом.'
             kb = [[btn(t, f'wz:t:{t}') for t in TYPES[:2]], [btn(t, f'wz:t:{t}') for t in TYPES[2:]], cancel]
         elif s == 'color':
             q = 'Какой цвет? Кнопкой, словом («голубой») или HEX (6FCAEF).'
-            names = list(COLORS)
-            kb = [[btn(f'{dot(COLORS[n])} {n}', f'wz:c:{COLORS[n]}') for n in names[i:i + 3]]
-                  for i in range(0, len(names), 3)] + [cancel]
+            kb = color_rows('wz:c') + [cancel]
         elif s == 'grams':
             q = 'Сколько граммов на катушке? Кнопкой или числом (взвесь без пустой катушки, если она начатая).'
             kb = [[btn(f'{g} г', f'wz:g:{g}') for g in GRAMS], cancel]
         elif s == 'name':
             q = 'Как назвать? Напиши (например «Blueberry») или пропусти.'
-            kb = [[btn('Пропустить', 'wz:n:', 'primary')], cancel]
+            kb = [[btn('Пропустить', 'wz:n:')], cancel]
         else:
             q = f'Название: <b>{esc(z.get("name") or "—")}</b>. Добавить?'
-            kb = [[btn('✅ Добавить', 'wz:ok', 'success')], cancel]
-        body = f'<h3>➕ Новая катушка</h3>{got}<p>{q}</p>'
+            kb = [[btn('Добавить', 'wz:ok')], cancel]
+        body = f'<b>Новая катушка</b>\n{got}\n{q}'
         edit = edit or z.get('mid')
         r = self.rich(body, {'inline_keyboard': kb}, edit=edit)
         if not edit and r.get('ok'): z['mid'] = r['result']['message_id']
@@ -389,20 +510,6 @@ class UI:
 
     def wiz_text(self, t):
         z = self.wiz; s = z['step']
-        if s == 'rename':
-            self.wiz = None
-            if t.strip().lower() != '/skip':
-                d = filament.load(); sp = filament.get(d, z['id'])
-                if sp: sp['name'] = t.strip()[:60]; filament.save(d); self.text(f'✏️ Назвала: {sp["name"]}')
-            self.sync_spools(); return True
-        if s == 'weigh':
-            m = re.fullmatch(r'\s*(\d+(?:[.,]\d+)?)\s*г?\s*', t)
-            if not m: self.text('Напиши число граммов, например 430'); return True
-            d = filament.load(); sp = filament.get(d, z['id']); self.wiz = None
-            if sp:
-                sp['remaining_g'] = float(m.group(1).replace(',', '.')); filament.save(d)
-                self.text(f'⚖️ Записала: {sp["name"] or sp["type"]} — {sp["remaining_g"]:.0f} г')
-            self.show_spools(); return True
         if s == 'type':
             z['type'] = t.strip()[:20]
         elif s == 'color':
@@ -412,9 +519,9 @@ class UI:
         elif s == 'grams':
             m = re.fullmatch(r'\s*(\d+(?:[.,]\d+)?)\s*г?\s*', t)
             if not m: self.text('Напиши число граммов, например 480'); return True
-            z['grams'] = float(m.group(1).replace(',', '.'))
+            z['grams'] = number(t)
         elif s == 'name':
-            z['name'] = t.strip()[:60]
+            z['name'] = '' if t == '/skip' else t.strip()[:60]
         else:
             return False
         self.wiz_next(); self.wiz_step(); return True
@@ -422,52 +529,124 @@ class UI:
     def wiz_add(self):
         z = self.wiz; self.wiz = None
         sid = filament.add(z['type'], z['color'], z['grams'], z.get('name') or '')
-        d = filament.load(); d['active'] = d.get('active') or sid; filament.save(d)
+        if z.get('price_rub') is not None: filament.set_price(sid, z['price_rub'], z.get('net_g') or 1000)
         return sid
 
     def stats_html(self, days=30):
-        raw = filament.rows(days); rs = filament.prints(raw)
-        if not rs: return f'<h3>📈 Расход за {days} дн.</h3><p>Печатей не записано.</p>'
-        tot = sum(r['used_g'] or 0 for r in rs); ok = sum(1 for r in rs if r['finished'])
+        raw = filament.rows(days)
+        jobs = filament.prints(raw)
+        if not jobs: return f'<b>Расход за {days} дней</b>\nЗа этот период нет печатей.'
+        total = sum(j['used_g'] or 0 for j in jobs)
+        ok = sum(j['finished'] for j in jobs)
+        money, missing = filament.cost_summary(raw)
+        lines = [f'<b>Расход за {days} дней</b>', f'~{total:.0f} г  ·  печатей — {len(jobs)}',
+                 f'Готово {ok}  ·  прервано {len(jobs)-ok}']
+        if any(j['cost_rub'] is not None for j in jobs):
+            lines.append(f'<b>{money:.2f} ₽</b> по известным ценам')
+        if missing: lines.append(f'Неполные данные о цене у {missing} печатей.')
         by = {}
         for r in raw:
-            k = (r['color'] or '', r['type'] or '?'); by[k] = by.get(k, 0) + (r['used_g'] or 0)
-        h = [f'<h3>📈 Расход за {days} дн.</h3>',
-             f'<p><b>~{tot:.0f} г</b> · печатей — {len(rs)} ({ok} до конца, {len(rs) - ok} прервано)</p>',
-             '<table striped compact><tr><th>Пластик</th><th>Ушло</th></tr>']
-        h += [f'<tr><td>{dot(c)} {esc(t)} #{esc(c or "?")}</td><td align="right">{g:.0f} г</td></tr>'
-              for (c, t), g in sorted(by.items(), key=lambda x: -x[1])]
-        h.append('</table><p><b>Последние</b></p><table compact>')
-        for r in rs[-5:][::-1]:
-            cut = '' if r['finished'] else f' (прервано на {r["percent"]}%)'
-            h.append(f'<tr><td>{r["ts"][5:16].replace("T", " ")}</td><td>{esc(r["task"])}{cut}</td>'
-                     f'<td align="right">{r["used_g"] if r["used_g"] is not None else "?"} г</td></tr>')
-        h.append('</table>')
-        return ''.join(h)
+            key = (r.get('type') or 'Без типа', r.get('color') or '')
+            by[key] = by.get(key, 0) + (r['used_g'] or 0)
+        lines.append('')
+        for (material, c), grams in sorted(by.items(), key=lambda v: -v[1])[:12]:
+            lines.append(f'{dot(c)} {esc(material[:20])} {esc(c)}  ·  <b>{grams:.0f} г</b>')
+        return '\n'.join(lines)
 
     def show_stats(self, days=30, edit=None):
-        kb = {'inline_keyboard': [[btn(f'{n} дн.', f'stats:{n}', 'primary' if n == days else None)
-                                   for n in (7, 30, 90, 365)]]}
-        self.rich(self.stats_html(days), kb, plain=filament.stats_text(days), edit=edit)
+        kb = [[btn(f'{n} дн.', f'stats:{n}', 'primary' if n == days else None) for n in (7, 30, 90, 365)],
+              [btn('История печатей', 'history:0'), btn('Катушки', 'spools+')]]
+        self.rich(self.stats_html(days), {'inline_keyboard': kb}, edit=edit)
+
+    def history(self, edit=None, page=0, key=None):
+        jobs = list(reversed(filament.prints(filament.rows())))
+        job = next((j for j in jobs if history_key(j) == key), None) if key else None
+        if job:
+            extra = print_history.details(HERE, job.get('print_id'))
+            when = datetime.fromisoformat(job['ts']).strftime('%d.%m.%Y  ·  %H:%M')
+            end = 'Готово' if job['finished'] else f'Прервана на {job["percent"]}%'
+            lines = [f'<b>{esc(job["task"][:130])}</b>', f'{when}  ·  {end}']
+            if 'minutes' in extra: lines.append(f'Время печати  ·  {duration(extra["minutes"])}')
+            used = job['used_g']
+            if used is not None: lines.append(f'Расход  ·  {used:g} г')
+            if job.get('cost_rub') is not None:
+                tail = ' по известным ценам' if job['partial_cost'] else ''
+                lines.append(f'Пластик  ·  {job["cost_rub"]:.2f} ₽{tail}')
+            events = extra.get('events') or []
+            if events: lines.append('\n<b>События</b>\n' + '\n'.join(esc(x[:115]) for x in events[-4:]))
+            if not extra.get('photo'): lines.append('\nФинальное фото не сохранено.')
+            picture = (lambda: Path(extra['photo']).read_bytes()) if extra.get('photo') else None
+            return self.rich('\n'.join(lines), {'inline_keyboard': [[btn('← К истории', f'history:{page}')]]},
+                             picture=picture)
+        page = max(0, min(page, max(0, (len(jobs)-1)//5)))
+        rows = []
+        for j in jobs[page*5:page*5+5]:
+            when = datetime.fromisoformat(j['ts']).strftime('%d.%m  %H:%M')
+            name = short(j['task'].replace('_print_plate_1', '').replace('_', ' '), 20)
+            rows.append([btn(f'{"✓" if j["finished"] else "×"}  {when}  ·  {name}', f'job:{page}:{history_key(j)}')])
+        rows += pages('history', page, len(jobs), 5)
+        rows.append([btn('Расход и стоимость', 'stats')])
+        caption = '<b>История печатей</b>\n' + ('Выберите печать, чтобы увидеть детали.' if jobs else 'Здесь появятся завершённые печати.')
+        self.rich(caption, {'inline_keyboard': rows}, edit=edit if edit not in self.photos else None)
 
     def on_text(self, t):
-        t = MENU.get(t.strip(), t.strip()); low = t.lower().split('@')[0]
-        if t.startswith('/') and t != '/skip': self.wiz = None
-        if self.wiz and (not t.startswith('/') or t == '/skip') and self.wiz_text(t): return True
-        if low in ('/start', '/help', 'помощь'):
-            self.text('Привет! Внизу меню: статус, фото, катушки, расход. Катушки добавляются и правятся кнопками. '
-                      'Любой вопрос про печать пиши обычным текстом — отвечу через Codex.\n\n'
-                      'Старые команды тоже работают: /add PLA 68724D 750 Название, /left 2 430, /use 2, /del 2.',
-                      MENU_KB); return True
-        if low in ('/status', 'статус'): self.send_card(); return True
-        if low in ('/spools', 'катушки'): self.show_spools(); return True
-        if low in ('/stats', 'расход', 'статистика'): self.show_stats(); return True
-        if low.startswith('/stats '):
-            a = t.split()[1]
-            if a.isdigit(): self.show_stats(int(a)); return True
-        if low == '/add':
-            self.wiz = {'step': 'type'}; self.wiz_step(); return True
-        return False
+        with self.form_lock:
+            if t.strip() in MENU:
+                self.text('Все разделы теперь в меню рядом с полем ввода.', HIDE_KEYBOARD)
+            if t.strip() == '📷 Фото':
+                self.wiz = None
+                self.w.handle_text('/photo')
+                return True
+            t = MENU.get(t.strip(), t.strip())
+            cmd = t.split(maxsplit=1)[0].lower().split('@')[0] if t else ''
+            args = t.split()[1:]
+            if cmd == '/skip' and (self.wiz or {}).get('step') != 'name':
+                self.text('Пропустить можно только название новой катушки.')
+                return True
+            if cmd.startswith('/') and cmd != '/skip': self.wiz = None
+            if self.wiz and (not cmd.startswith('/') or cmd == '/skip'):
+                try:
+                    if self.wiz['step'] in ('rename', 'recolor', 'weigh', 'price'):
+                        self.apply_change(t)
+                    elif not self.wiz_text(t): self.text('Подтвердите действие кнопкой или нажмите «Отмена».')
+                except ValueError as e: self.text(str(e))
+                return True
+            if cmd in ('/start', '/help', 'помощь'):
+                self.text('Bambu A1 · Сторож печати\n\n/status — печать и время до конца\n/photo — фото стола\n'
+                          '/spools — взвесить или сменить катушку\n/stock — все катушки, цены и настройки\n'
+                          '/add — новая катушка\n/history — печати и фотографии\n/stats — расход и стоимость\n\n'
+                          'Можно задать вопрос о печати обычным сообщением.', HIDE_KEYBOARD)
+            elif cmd in ('/status', 'статус'): self.send_card()
+            elif cmd in ('/spools', 'катушки'): self.show_spools()
+            elif cmd == '/stock': self.show_stock()
+            elif cmd.startswith(('/use', '/del')):
+                if cmd not in ('/use', '/del') or len(args) != 1 or not args[0].isdigit():
+                    self.text('Укажите номер катушки, например /use 2 или /del 2.')
+                elif not filament.get(filament.load(), args[0]):
+                    self.text('Катушка не найдена. Откройте /stock.')
+                else:
+                    self.navigate(('use:' if cmd == '/use' else 'del?:') + args[0], None)
+            elif cmd in ('/stats', 'расход', 'статистика'):
+                self.show_stats(min(3650, max(1, int(args[0]))) if args and re.fullmatch(r'\d{1,4}', args[0]) else 30)
+            elif cmd in ('/history', 'история'): self.history()
+            elif cmd == '/add' and not args: self.begin_add()
+            elif cmd == '/cancel': self.show_spools()
+            elif cmd == '/price':
+                try:
+                    if len(args) not in (2, 3): raise ValueError
+                    with self.w.lock:
+                        filament.set_price(args[0], number(args[1], True), number(args[2]) if len(args) == 3 else 1000)
+                    self.spool_view(args[0])
+                except ValueError: self.text('Формат /price 2 1490 1000 — номер катушки, цена в ₽ и масса пластика в граммах.')
+            else: return False
+            return True
+
+    def begin_add(self, copy=None):
+        self.wiz = {'step': 'type'}
+        if copy:
+            self.wiz.update(step='grams', type=copy['type'], color=copy['color'],
+                            name=copy.get('name') or '', price_rub=copy.get('price_rub'), net_g=copy.get('net_g'))
+        self.wiz_step()
 
     def run_control(self, command, control_id, answer, message=None):
         error = self.w.send_control(command, control_id)
@@ -516,49 +695,97 @@ class UI:
             return True
         if data == 'photo':
             self.toast(cq, 'Снимаю…')
-            self.w.handle_text('/photo'); return True
-        if data == 'spools': self.toast(cq); self.show_spools(mid); return True
-        if data == 'spools+': self.toast(cq); self.show_spools(); return True
-        if data.startswith('sp:'): self.toast(cq); self.spool_view(data[3:], mid); return True
-        if data.startswith('use:'):
-            d = filament.load(); s = filament.get(d, data[4:])
-            if s: filament.switch(d, s['id'], *self.printing()); filament.save(d)
-            self.toast(cq, f'На принтере: {s["name"] or s["type"]}' if s else 'Нет такой катушки')
-            self.show_spools(mid); return True
-        if data.startswith('weigh:'):
-            self.toast(cq); self.wiz = {'step': 'weigh', 'id': data[6:]}
-            s = filament.get(filament.load(), data[6:])
-            self.text(f'Сколько граммов осталось на «{s["name"] or s["type"] if s else "?"}»? Напиши число '
-                      f'(вес пластика без пустой катушки).', {'force_reply': True,
-                                                               'input_field_placeholder': 'например 430'})
+            self.w.handle_text('/photo')
             return True
-        if data.startswith('del?:'):
-            self.toast(cq); sid = data[5:]
-            self.api('editMessageReplyMarkup', {'chat_id': self.chat, 'message_id': mid, 'reply_markup': {
-                'inline_keyboard': [[btn('🗑 Да, убрать', f'del:{sid}', 'danger'), btn('Отмена', f'sp:{sid}')]]}})
-            return True
-        if data.startswith('del:'):
-            d = filament.load(); s = filament.get(d, data[4:])
-            if s:
-                d['spools'].remove(s)
-                if d.get('active') == s['id']: d['active'] = None
-                filament.save(d)
-            self.toast(cq, 'Убрала'); self.show_spools(mid); return True
-        if data == 'add':
-            self.toast(cq); self.wiz = {'step': 'type'}; self.wiz_step(); return True
-        if data.startswith('wz:'):
-            if not self.wiz and data != 'wz:cancel':
-                self.toast(cq, 'Начни заново: ➕ Новая катушка'); return True
-            k, _, v = data[3:].partition(':')
-            if k == 'cancel':
-                self.wiz = None; self.toast(cq, 'Отменено')
-                self.api('deleteMessage', {'chat_id': self.chat, 'message_id': mid}); return True
-            if k == 'ok':
-                sid = self.wiz_add(); self.toast(cq, f'Добавлена катушка #{sid}')
-                self.show_spools(mid); return True
-            self.wiz[{'t': 'type', 'c': 'color', 'g': 'grams', 'n': 'name'}[k]] = float(v) if k == 'g' else v
-            self.toast(cq); self.wiz_next(); self.wiz_step(mid); return True
-        if data == 'stats' or data.startswith('stats:'):
-            self.toast(cq); days = int(data[6:]) if data.startswith('stats:') else 30
-            self.show_stats(days, mid if data.startswith('stats:') else None); return True
-        self.toast(cq); return True
+        self.toast(cq)
+        with self.form_lock:
+            if 'photo' in msg: self.photos.add(mid)
+            try:
+                self.navigate(data, mid)
+            except ValueError as e: self.text(str(e))
+        return True
+
+    def navigate(self, data, mid):
+        action, _, value = data.partition(':')
+        if action == 'spools+': return self.show_spools()
+        if action == 'spools': return self.show_spools(mid)
+        if action in ('list', 'pick'): return self.show_stock(mid, int(value), action == 'pick')
+        if action == 'history+': return self.history()
+        if action == 'history': return self.history(mid, int(value))
+        if action == 'job':
+            page, _, key = value.partition(':')
+            return self.history(mid, int(page), key)
+        if action == 'stats': return self.show_stats(int(value) if value else 30, mid if value else None)
+        if action == 'sp': return self.spool_view(value, mid)
+        if action in ('weigh', 'price', 'rename', 'recolor'): return self.change(action, value, mid)
+        if action == 'editcolor':
+            if self.wiz and self.wiz.get('mid') == mid and self.wiz['step'] == 'recolor': self.apply_change(value)
+            return
+        if action in ('use', 'del?', 'confirm', 'clone'):
+            db = filament.load()
+            sp = filament.get(db, value.split(':')[0])
+            if not sp: return self.show_spools(mid)
+            if action == 'clone': return self.begin_add(sp)
+            if action in ('use', 'del?'):
+                removing = action == 'del?'
+                if removing and self.printing()[0] and self.in_use(db, sp):
+                    return self.text('С этой катушки идёт списание. Удалить её можно после печати.')
+                if removing or self.printing()[0]:
+                    token = secrets.token_hex(5)
+                    self.wiz = {'step': 'confirm_change', 'mid': mid, 'token': token, 'action': action,
+                                'id': sp['id'], 'session': self.w.control_id}
+                    title = 'Удалить катушку' if removing else 'Уже установили на принтер'
+                    kb = [[btn('Удалить' if removing else 'Да, заменён', f'confirm:{sp["id"]}:{token}',
+                               'danger' if removing else None), btn('Отмена', f'sp:{sp["id"]}' if removing else 'spools')]]
+                    label = esc(spool_label(sp))
+                    if sum(spool_label(item) == spool_label(sp) for item in db['spools']) > 1:
+                        label = f"№{sp['id']} {label}"
+                    result = self.rich(f'{title} <b>{label}</b>?', {'inline_keyboard': kb}, edit=mid)
+                    if not mid and result.get('ok'): self.wiz['mid'] = result['result']['message_id']
+                    return
+            with self.w.lock:
+                db = filament.load()
+                sp = filament.get(db, sp['id'])
+                if not sp: raise ValueError('Катушки больше нет. Откройте /spools.')
+                if action == 'confirm':
+                    z = self.wiz or {}
+                    if (z.get('step') != 'confirm_change' or z.get('mid') != mid or z.get('id') != sp['id']
+                            or z.get('session') != self.w.control_id or z.get('token') != value.partition(':')[2]):
+                        raise ValueError('Подтверждение устарело. Откройте /spools.')
+                    action = z['action']
+                    self.wiz = None
+                elif self.printing()[0]: raise ValueError('Печать уже идёт. Выберите катушку ещё раз.')
+                if action == 'del?':
+                    if self.printing()[0] and self.in_use(db, sp): raise ValueError('Катушка участвует в печати.')
+                    db['last_id'] = max(db.get('last_id', 0), sp['id'])
+                    db['spools'].remove(sp)
+                    if db.get('active') == sp['id']: db['active'] = None
+                else:
+                    filament.switch(db, sp['id'], *self.printing())
+                filament.save(db)
+            self.show_spools(mid)
+            self.changed()
+            return
+        if action == 'add': return self.begin_add()
+        if action == 'wz':
+            z = self.wiz or {}
+            if mid != z.get('mid'): return self.text('Эта форма закрыта. Откройте /add.')
+            key, _, val = value.partition(':')
+            if key == 'cancel':
+                self.wiz = None
+                return self.rich('Добавление отменено.', {'inline_keyboard': [[btn('К катушкам', 'spools')]]}, edit=mid)
+            expected = {'type': 't', 'color': 'c', 'grams': 'g', 'name': 'n', 'confirm': 'ok'}
+            if expected.get(z.get('step')) != key: return
+            if key == 'ok':
+                with self.w.lock: sid = self.wiz_add()
+                self.spool_view(sid, mid)
+                self.changed()
+                return
+            z[z['step']] = number(val) if key == 'g' else val
+            self.wiz_next()
+            self.wiz_step(mid)
+
+    def in_use(self, db, spool):
+        task, pct = self.printing()
+        return (filament.active(db, self.w.state.get('vt_tray')) == spool
+                or any(str(sid) == str(spool['id']) for sid, _ in (filament.segments(task, pct) or [])))

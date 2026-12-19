@@ -50,7 +50,8 @@ class WatchdogTests(unittest.TestCase):
         self.w.job = {'task': 'box', 'pct': 25, 'done': False, 'grams': 100, 'start': '2026-01-01T10:00:00'}
         self.ui = self.w.ui
         self.ui.card = 10
-        self.ui.api = Mock(return_value={'ok': True})
+        self.ui.api = Mock(return_value={'ok': True, 'result': {'message_id': 11}})
+        self.ui.media_api = Mock(return_value={'ok': True, 'result': {'message_id': 12}})
         self.ui.refresh_card = Mock()
         self.report(gcode_state='RUNNING', subtask_name='box', mc_percent=25)
 
@@ -261,6 +262,130 @@ class WatchdogTests(unittest.TestCase):
         self.report(gcode_state='RUNNING')
         self.assertNotEqual(self.w.control_id, old)
         self.assertIsNotNone(self.w.control_id)
+
+    def test_compact_card_has_two_neutral_actions_and_an_accurate_reserve(self):
+        filament.add('PLA', '95C643', 505, 'Green')
+        filament.add('PLA', '414950', 345, 'Graphite')
+        filament.add('PLA', 'FFFFEE', 760, 'Ivory')
+        self.mocked(bot_ui.panel_art, 'spool_card', return_value=b'jpeg')
+        self.ui.on_text('/spools')
+        _, caption, kb, edit = self.ui.media_api.call_args.args
+        self.assertIsNone(edit)
+        self.assertEqual(kb['inline_keyboard'], [[bot_ui.btn('Взвесить', 'weigh:1'),
+                                                  bot_ui.btn('Сменить', 'pick:0')]])
+        self.assertIn('2 шт.', caption)
+        self.assertIn('1,10 кг', caption)
+        self.press('pick:0', mid=12)
+        data = self.ui.api.call_args.args[1]
+        self.assertEqual(data['message_id'], 12)
+        options = [b['callback_data'] for row in data['reply_markup']['inline_keyboard'] for b in row]
+        self.assertNotIn('use:1', options)
+        self.assertIn('use:2', options)
+        self.assertIn('use:3', options)
+
+    def test_identical_spool_names_remain_distinguishable_when_switching(self):
+        for _ in range(3): filament.add('PLA', 'FFFFFF', 500, '')
+        self.ui.show_stock(choose=True)
+        rows = self.ui.api.call_args.args[1]['reply_markup']['inline_keyboard']
+        self.assertNotEqual(rows[0][0]['text'], rows[1][0]['text'])
+        self.assertIn('№2', rows[0][0]['text'])
+        self.press('use:2', mid=11)
+        self.assertIn('№2', self.ui.api.call_args.args[1]['text'])
+
+    def test_menu_stock_can_open_active_settings_without_a_persistent_keyboard(self):
+        filament.add('PLA', '000000', 21, 'Black')
+        self.ui.on_text('🧵 Катушки')
+        self.assertEqual(self.ui.api.call_args_list[0].args[1]['reply_markup'], {'remove_keyboard': True})
+        self.ui.on_text('/stock')
+        self.assertEqual(self.ui.api.call_args.args[1]['reply_markup']['inline_keyboard'][0][0]['callback_data'], 'sp:1')
+        self.ui.on_text('/help')
+        self.assertIn('/stock', self.ui.api.call_args.args[1]['text'])
+
+    def test_switch_from_command_is_confirmed_once_and_protects_both_spools(self):
+        filament.add('PLA', '95C643', 300, 'Green')
+        filament.add('PLA', '000000', 200, 'Black')
+        self.w.handle_text('/use 2')
+        self.assertEqual(filament.load()['active'], 1)
+        confirm = self.ui.api.call_args.args[1]['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        self.press(confirm, mid=99)
+        self.assertEqual(filament.load()['active'], 1)
+        self.press(confirm, mid=11)
+        self.assertEqual(filament.load()['active'], 2)
+        self.press(confirm, mid=11)
+        self.assertEqual(filament.segments('box', 50), [(1, 25), (2, 25)])
+        for sid in (1, 2):
+            self.w.handle_text(f'/del {sid}')
+            self.assertIsNone(self.ui.wiz)
+            self.assertIsNotNone(filament.get(filament.load(), sid))
+        self.w.client.publish.assert_not_called()
+
+    def test_first_spool_and_expired_add_form(self):
+        self.ui.on_text('/spools')
+        self.assertIn('add', str(self.ui.api.call_args.args[1]['reply_markup']))
+        self.ui.on_text('/add')
+        for data in ['wz:t:PLA Basic', 'wz:c:95C643', 'wz:g:750', 'wz:n:']:
+            self.press(data, mid=11)
+        self.press('wz:ok', mid=22)
+        self.assertFalse(filament.load()['spools'])
+        self.press('wz:ok', mid=11)
+        self.press('wz:ok', mid=11)
+        self.assertEqual(len(filament.load()['spools']), 1)
+        self.assertEqual(filament.load()['active'], 1)
+
+    def test_ui_weight_during_print_keeps_physical_remainder(self):
+        sid = filament.add('PLA', 'AAAAAA', 500, 'green')
+        self.ui.navigate(f'weigh:{sid}', 10)
+        self.ui.on_text('450')
+        spool = filament.get(filament.load(), sid)
+        self.assertEqual(spool['remaining_g'], 475.0)
+        self.assertEqual(filament.live_left(spool, 'box', 100, 25), 450.0)
+
+    def test_ui_price_requires_explicit_mass_and_keeps_price_fields(self):
+        sid = filament.add('PLA', 'AAAAAA', 500, 'green')
+        self.ui.navigate(f'price:{sid}', 10)
+        self.ui.on_text('990 / 750')
+        spool = filament.get(filament.load(), sid)
+        self.assertEqual(spool['price_rub'], 990.0)
+        self.assertEqual(spool['net_g'], 750.0)
+
+    def test_stale_spool_change_confirmation_is_rejected_after_state_change(self):
+        sid = filament.add('PLA', 'AAAAAA', 500, 'green')
+        self.ui.navigate(f'use:{sid}', 10)
+        token = self.ui.wiz['token']
+        self.report(gcode_state='PAUSE')
+        with self.assertRaises(ValueError): self.ui.navigate(f'confirm:{sid}:{token}', 10)
+        self.assertIsNotNone(self.ui.wiz)
+
+    def test_history_rejects_invalid_job_id_without_external_calls(self):
+        self.ui.navigate('job:0:missing-print-id', 10)
+        self.assertTrue(self.ui.api.called)
+        self.assertFalse(self.ui.media_api.called)
+
+    def test_photo_400_html_falls_back_to_plain_text(self):
+        self.ui.media_api.return_value = {'ok': False, 'error_code': 400,
+                                          'description': "can't parse entities"}
+        self.ui.api.side_effect = [{'ok': False, 'error_code': 400, 'description': 'parse error'},
+                                   {'ok': True, 'result': {'message_id': 13}}]
+        self.ui.rich('<b>broken & text</b>', picture=lambda: b'jpg', plain='broken text')
+        self.ui.media_api.assert_called_once()
+        self.assertEqual(self.ui.api.call_count, 2)
+        self.assertNotIn('parse_mode', self.ui.api.call_args.args[1])
+        self.assertEqual(self.ui.api.call_args.args[1]['text'], 'broken text')
+
+    def test_photo_timeout_does_not_duplicate_text_fallback(self):
+        self.ui.media_api.return_value = {'ok': False, 'description': 'Нет ответа Telegram'}
+        self.ui.rich('<b>caption</b>', picture=lambda: b'jpg')
+        self.ui.media_api.assert_called_once()
+        self.ui.api.assert_not_called()
+
+    def test_clone_opens_add_flow_with_copied_fields(self):
+        sid = filament.add('PLA', 'AAAAAA', 500, 'green')
+        filament.set_price(sid, 990, 750)
+        self.ui.navigate(f'clone:{sid}', 10)
+        self.assertEqual(self.ui.wiz['step'], 'grams')
+        self.assertEqual(self.ui.wiz['type'], 'PLA')
+        self.assertEqual(self.ui.wiz['color'], 'AAAAAA')
+        self.assertEqual(self.ui.wiz['price_rub'], 990.0)
 
     def test_card_refresh_replaces_expired_buttons_with_unchanged_text(self):
         self.ui.rich = Mock(return_value={'ok': True})

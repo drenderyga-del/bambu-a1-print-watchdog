@@ -75,7 +75,7 @@ stored locally in `history/`. Existing usage is preserved. Unknown prices are ex
 - **Bambu Lab A1** (other Bambu models will likely work too, but this is untested).
 - **A Mac** that stays on during prints, on the same network as the printer.
   (On-screen notifications and frame resizing use built-in macOS tools. On Linux everything else should work.)
-- **Python 3.10+** and the `paho-mqtt` library.
+- **Python 3.10+** and `paho-mqtt`. Install `Pillow` for illustrated cards.
 - **Codex CLI** signed in to an OpenAI account (it has its own usage limits: when they run out, frames are not
   checked, but everything else keeps working).
 - **Telegram** and your own bot (one minute with @BotFather).
@@ -99,7 +99,7 @@ You'll also need the printer's **serial number**: it is in the printer settings 
 ```bash
 git clone https://github.com/drenderyga-del/bambu-a1-print-watchdog.git
 cd bambu-a1-print-watchdog
-python3 -m pip install paho-mqtt
+python3 -m pip install paho-mqtt "Pillow>=9.1"
 ```
 
 ### 3. Codex CLI
@@ -156,17 +156,24 @@ Within half a minute a pinned card with the printer status appears in the bot. T
   checking frames.
 - **For the AI to compare frames with the model**, keep the sliced 3mf in a neighbouring folder under the same
   name it was printed with: `../<project>/<name>.3mf`. Without it the check still works, just without a preview.
-- **The card** at the top of the chat: progress, time left and ETA, layer, temperatures, the last AI check, the
-  spool and what is left on it including the current print. Buttons: 📷 Photo, ⏸ Pause (asks to confirm), 🧵 Spools.
+- **Print card.** The pinned message shows progress, time left, layer, temperatures, the last AI check
+  and the estimated spool balance. Photo requests a fresh frame. Pause asks for confirmation while printing.
+  Use `/status` to create a fresh card.
 - **A pause from the watchdog**: you get the frame and ▶️ Resume / ⏹ Stop buttons. Look at the printer and decide.
 - **Expired buttons.** When the job changes, a pause ends or the printer reconnects, old controls expire.
   Use `/status` to get a fresh card. If the printer has been silent for over a minute, the watchdog waits for
   fresh status data before sending commands.
-- **Spools**: 🧵 Spools → the list with what's left. Tap a spool to put it on the printer, record its weight after
-  weighing, or remove it. ➕ New spool walks you through type, colour (button, word or HEX), grams and name.
-- **Changing spools mid-print**: swap the spool, then press "Put on printer" on the new one. The print's usage is
-  split between the spools based on progress. The statistics count this as a single print.
-- **Usage**: 📈 Usage → a table for 7/30/90/365 days.
+- **Spools.** Open the Telegram menu next to the message field. Use `/spools` for the active spool and
+  total reserve. Tap Weigh and enter grams of filament excluding the empty spool. The bot accounts for
+  material used so far in the current print. Use `/help` to dismiss an older persistent keyboard.
+- **Switching spools.** Physically change the spool first, then tap Switch and select the replacement.
+  During a print the bot asks for confirmation and splits usage according to progress. Statistics count
+  one print. Spools used in that print cannot be removed until it ends.
+- **Inventory.** Use `/stock` to rename, recolour, weigh, price, copy or remove a spool. Use `/add` for
+  step-by-step entry. Enter `1490` for a kilogram or `990 / 750` for 750 g. The equivalent command for
+  spool 2 is `/price 2 990 750`. Prices are in RUB and apply to future usage records.
+- **History.** Open `/history` and choose a print to see usage, duration, events and a final photo when
+  available. Use `/stats` for 7, 30, 90 or 365 days of usage and cost. Incomplete prices are flagged.
 - **Ask in plain text**: "how long is left?", "is the spool enough?" — Codex answers.
 - Text commands also work: `/status`, `/photo`, `/spools`, `/add PLA 68724D 750 Name`,
   `/left 2 430` (spool #2 has 430 g left), `/use 2`, `/del 2`, `/stats 7`, `/help`.
@@ -239,21 +246,21 @@ The tests use temporary files and simulate the printer, Telegram and Codex.
 | file | what it is |
 |---|---|
 | `monitor.py` | the watchdog: printer link, camera, AI check, pause, Telegram |
-| `bot_ui.py` | bot interface: card, spools, add-spool wizard, usage |
+| `bot_ui.py`, `panel_art.py` | Telegram menu, illustrated cards, spools and statistics |
+| `inspection.py`, `review_schema.json` | check intervals and auto-pause conditions |
+| `delivery.py`, `print_history.py` | notification queue and job archive |
 | `filament.py` | spool and usage tracking |
 | `run.sh` | keeps the watchdog running and restarts it |
 | `print_job.py` | sending and starting prints over the network |
 | `tg_setup.py` | connecting the Telegram bot |
 | `prompt.txt`, `verdict_schema.json` | instructions and answer format for the AI |
-| `widgets/` | Telegram HTML widgets for the card and spools (Telegram currently refuses them, see below) |
+| `widgets/` | legacy interface templates |
 
 Secrets (`telegram.json`, `printer.json`, `config.json`) and working files (frames, logs, the spool list, usage)
 are in `.gitignore` and never go into the repository.
 
-**About widgets.** Bot API 10.4 (November 2026) added in-chat HTML widgets, and they are already made for the card
-and the spools. But since mid-November Telegram refuses widgets from regular bots
-(`INPUT_MEDIA_WIDGET_NOT_ALLOWED`). So the bot shows the same content as messages with tables and coloured buttons,
-and will switch to widgets by itself once they are allowed.
+The bot renders cards locally and sends them as photos with Telegram buttons. Without Pillow or a
+Cyrillic font it sends text. No domain or web server is required.
 
 ## License
 
