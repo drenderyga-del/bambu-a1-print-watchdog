@@ -829,7 +829,6 @@ class Watch:
                 first = os.path.join(FRAMES, 'suspect_first.jpg')
                 shutil.copyfile(current, first)
                 self.reviewing = True
-                time.sleep(45)
                 if control_id != self.control_id: return
                 try:
                     second = save_frame(grab_frame(self.ip, self.code))

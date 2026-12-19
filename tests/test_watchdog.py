@@ -407,10 +407,38 @@ class WatchdogTests(unittest.TestCase):
         self.assertIn('current reason', self.w.status_text())
         self.assertIn('current reason', self.ui.card_data())
 
-    def test_change_during_delay_cancels_recheck(self):
-        self.sleep.side_effect = lambda _: self.report(gcode_state='PAUSE')
+    def test_suspect_and_fail_trigger_immediate_two_frame_review(self):
+        for verdict in ('suspect', 'fail'):
+            with self.subTest(verdict=verdict):
+                self.sleep.reset_mock()
+                monitor.grab_frame.reset_mock()
+                ai = self.check_frame([(verdict, 'first'), ('ok', 'clear')])
+                self.sleep.assert_not_called()
+                monitor.grab_frame.assert_called_once()
+                self.assertEqual(ai.call_count, 2)
+                second = ai.call_args.args
+                self.assertEqual(Path(second[0]).read_bytes(), b'second')
+                self.assertEqual(Path(second[5][0]).read_bytes(), b'first')
+                self.assertFalse(self.w.reviewing)
+                self.w.client.publish.assert_not_called()
+
+    def test_state_change_during_capture_cancels_recheck(self):
+        def capture(*args):
+            self.report(gcode_state='PAUSE')
+            return b'second'
+        monitor.grab_frame.side_effect = capture
         ai = self.check_frame([('suspect', 'first')])
         ai.assert_called_once()
+        self.assertFalse(self.w.reviewing)
+        self.w.client.publish.assert_not_called()
+
+    def test_failed_immediate_capture_warns_without_using_old_photo(self):
+        monitor.grab_frame.side_effect = TimeoutError()
+        ai = self.check_frame([('suspect', 'first')])
+        ai.assert_called_once()
+        self.notify.assert_called_once()
+        self.assertEqual(Path(self.notify.call_args.args[2]).read_bytes(), b'first')
+        self.assertFalse(self.w.reviewing)
         self.w.client.publish.assert_not_called()
 
     def test_review_uses_astra_without_first_models_diagnosis(self):

@@ -33,7 +33,7 @@ The Telegram chat also holds a pinned card with the live print status and keeps 
    This needs the printer in **LAN Only** mode with **Developer Mode** on.
 2. **Frame checks.** Every 3 minutes the watchdog sends the latest frame to [Codex CLI](https://github.com/openai/codex)
    together with a preview of the model from the 3mf file. The AI answers `ok`, `suspect`, `fail` or `unclear`
-   (can't see). After `suspect` or `fail` the watchdog waits 45 seconds and checks a new frame.
+   (can't see). After `suspect` or `fail` the watchdog immediately captures a second frame and submits both for review.
    It pauses only if the second verdict is `fail`, the same print is still running and auto-pause is enabled.
    Once the printer confirms the pause, the bot sends the frame with ▶️ Resume and ⏹ Stop buttons.
    If you press Resume, the watchdog treats that frame as normal for the rest of this print.
@@ -51,7 +51,7 @@ on its own is pause on a failure. Resume or stop with the Telegram buttons.
 
 ### Independent review and alerts
 
-Luna screens each scheduled frame. When it reports `suspect` or `fail`, the watchdog waits 45 seconds,
+Luna screens each scheduled frame. When it reports `suspect` or `fail`, the watchdog immediately
 takes a fresh photo and gives **GPT-6.3 Astra** both frames. The review does not include Luna's diagnosis.
 Auto-pause requires the reviewer to identify the same visible detachment, spaghetti or nozzle blob in both
 images. If the review fails or remains uncertain, the printer keeps running and the bot asks you to check.
