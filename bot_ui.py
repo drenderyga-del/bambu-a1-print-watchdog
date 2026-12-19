@@ -188,15 +188,20 @@ class UI:
         sp = filament.get(d, rest.split(':')[0])
         if not sp: return ans('нет такой катушки')
         if k == 'use':
-            filament.switch(d, sp['id'], *self.printing()); msg = 'теперь на принтере'
+            filament.switch(d, sp['id'], *self.printing(), tray=self.w.state.get('vt_tray')); msg = 'теперь на принтере'
         elif k == 'w':
-            sp['remaining_g'] = float(rest.split(':')[1]); msg = f'записала {sp["remaining_g"]:.0f} г'
+            weight = float(rest.split(':')[1])
+            with self.w.lock:
+                filament.weigh(sp['id'], weight, *self.printing(), (self.w.job or {}).get('grams'))
+            self.w.check_supply()
+            msg = f'записала {weight:.0f} г'
         elif k == 'del':
             d['spools'].remove(sp); msg = 'убрала'
             if d.get('active') == sp['id']: d['active'] = None
         else:
             return ans('?')
-        filament.save(d); self.widget_data(mid, self.spools_data()); ans(msg)
+        if k != 'w': filament.save(d)
+        self.widget_data(mid, self.spools_data()); ans(msg)
         if mid != self.spools_mid: self.spools_mid = mid
         self.sync_spools()
 
@@ -400,8 +405,11 @@ class UI:
             if not m: self.text('Напиши число граммов, например 430'); return True
             d = filament.load(); sp = filament.get(d, z['id']); self.wiz = None
             if sp:
-                sp['remaining_g'] = float(m.group(1).replace(',', '.')); filament.save(d)
-                self.text(f'⚖️ Записала: {sp["name"] or sp["type"]} — {sp["remaining_g"]:.0f} г')
+                weight = float(m.group(1).replace(',', '.'))
+                with self.w.lock:
+                    filament.weigh(sp['id'], weight, *self.printing(), (self.w.job or {}).get('grams'))
+                self.text(f'⚖️ Записала: {sp["name"] or sp["type"]} — {weight:.0f} г')
+                self.w.check_supply()
             self.show_spools(); return True
         if s == 'type':
             z['type'] = t.strip()[:20]
@@ -422,7 +430,6 @@ class UI:
     def wiz_add(self):
         z = self.wiz; self.wiz = None
         sid = filament.add(z['type'], z['color'], z['grams'], z.get('name') or '')
-        d = filament.load(); d['active'] = d.get('active') or sid; filament.save(d)
         return sid
 
     def stats_html(self, days=30):
@@ -456,6 +463,7 @@ class UI:
         if self.wiz and (not t.startswith('/') or t == '/skip') and self.wiz_text(t): return True
         if low in ('/start', '/help', 'помощь'):
             self.text('Привет! Внизу меню: статус, фото, катушки, расход. Катушки добавляются и правятся кнопками. '
+                      'Для выбора напиши «печатаем сегодня фиолетовым» или «печатаем Blueberry». '
                       'Любой вопрос про печать пиши обычным текстом — отвечу через Codex.\n\n'
                       'Старые команды тоже работают: /add PLA 68724D 750 Название, /left 2 430, /use 2, /del 2.',
                       MENU_KB); return True
@@ -521,8 +529,11 @@ class UI:
         if data == 'spools+': self.toast(cq); self.show_spools(); return True
         if data.startswith('sp:'): self.toast(cq); self.spool_view(data[3:], mid); return True
         if data.startswith('use:'):
-            d = filament.load(); s = filament.get(d, data[4:])
-            if s: filament.switch(d, s['id'], *self.printing()); filament.save(d)
+            with self.w.lock:
+                d = filament.load(); s = filament.get(d, data[4:])
+                if s:
+                    filament.switch(d, s['id'], *self.printing(), tray=self.w.state.get('vt_tray'))
+                    filament.save(d)
             self.toast(cq, f'На принтере: {s["name"] or s["type"]}' if s else 'Нет такой катушки')
             self.show_spools(mid); return True
         if data.startswith('weigh:'):

@@ -72,12 +72,45 @@ def get(d, sid):
 
 
 def active(d, tray=None):
-    s = get(d, d.get('active'))
-    if s: return s
-    if tray:
-        same = [x for x in d['spools'] if norm_color(x['color']) == norm_color(tray.get('tray_color'))]
-        if len(same) == 1: return same[0]
-    return None
+    # An External setting is not a sensor or a unique physical spool ID.
+    return get(d, d.get('active'))
+
+
+def external(tray):
+    tray = tray or {}
+    code = norm_color(tray.get('tray_color'))
+    material = (tray.get('tray_type') or '').strip().upper()
+    if not material or not re.fullmatch('[A-F0-9]{6}', code): return None
+    return [material, code]
+
+
+def check_default(tray):
+    """Check the first complete External report of a new print, once."""
+    current = external(tray)
+    d = load()
+    spool = active(d)
+    if not spool:
+        if d['spools']:
+            return 'Катушка не выбрана. Напишите, например, «печатаем фиолетовым» или откройте /spools.'
+        return None
+    if not current: return None
+    previous = d.get('selection') or {}
+    last = previous.get('external') if previous.get('id') == spool['id'] else None
+    same = (current[1] == norm_color(spool['color'])
+            and current[0].partition(' ')[0] == (spool.get('type') or '?').strip().upper().partition(' ')[0])
+    # A manual choice wins even when External was already out of date.
+    if current == last or same or (previous.get('id') == spool['id'] and not last):
+        if current != last:
+            d['selection'] = {'id': spool['id'], 'external': current}
+            save(d)
+        return None
+    # No automatic debit to an old default or a similar-looking spool.
+    d['active'] = None
+    d['unconfirmed'] = spool['id']
+    save(d)
+    return (f'Проверьте катушку. В External указано {current[0]} #{current[1]}, '
+            f'раньше выбрана №{spool["id"]} · {spool.get("name") or spool["type"]}. '
+            'Напишите «печатаем» и цвет или название. До выбора расход останется без привязки.')
 
 
 def add(type_, color, remaining, name=''):
@@ -86,7 +119,7 @@ def add(type_, color, remaining, name=''):
     d['last_id'] = sid
     d['spools'].append({'id': sid, 'type': type_.upper(), 'color': norm_color(color), 'name': name,
                         'remaining_g': float(remaining), 'added': datetime.now().isoformat(timespec='seconds')})
-    if d.get('active') is None: d['active'] = sid
+    if len(d['spools']) == 1 and not d.get('unconfirmed'): d['active'] = sid
     save(d); return sid
 
 
@@ -100,9 +133,13 @@ def set_price(sid, price_rub, net_g=1000):
     save(d); return s
 
 
-def switch(d, new_id, task=None, pct=None):
-    old = d.get('active'); d['active'] = new_id
-    if not task or pct is None or old == new_id: return
+def switch(d, new_id, task=None, pct=None, *, tray=None, changed_now=False):
+    old = d.get('active')
+    d['active'] = new_id
+    d['selection'] = {'id': new_id, 'external': external(tray)}
+    d.pop('unconfirmed', None)
+    if old is None and not changed_now: return
+    if not task or pct is None or old == new_id or not pct: return
     try:
         with open(SPLIT) as f: sp = json.load(f)
     except (OSError, ValueError):
