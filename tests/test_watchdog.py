@@ -615,7 +615,7 @@ class WatchdogTests(unittest.TestCase):
         self.report(gcode_state='FINISH', mc_percent=100)
         return self.w.job['print_id']
 
-    def test_finish_edits_existing_card_once_and_saves_the_exact_frame(self):
+    def test_finish_queues_one_new_card_and_updates_pin_with_the_exact_frame(self):
         filament.add('PLA Basic', '5E43B7', 288.3, 'Purple')
         self.w.job['grams'] = 15.8
         pid = self.complete_with_camera()
@@ -633,12 +633,21 @@ class WatchdogTests(unittest.TestCase):
         self.assertEqual(controls['inline_keyboard'][0][0]['callback_data'], 'finishpic:' + pid)
         self.notify.assert_not_called()
         self.local_notice.assert_called_once()
-        self.finish_queue.enqueue.assert_called_once_with('✅ Готово', None, None)
+        self.finish_queue.enqueue.assert_called_once()
+        text, panel, keyboard = self.finish_queue.enqueue.call_args.args
+        self.assertEqual(panel, b'card')
+        self.assertTrue(text.startswith('✅ Готово\n'))
+        self.assertIn('Purple', text)
+        self.assertIn('осталось 272,5 г', text.replace('\u202f', ' '))
+        self.assertNotIn('<b>', text)
+        self.assertEqual(keyboard, controls)
+        self.assertEqual(self.ui.card, 10)
         self.assertEqual(len(filament.rows()), 1)
         self.ui.media_api.reset_mock()
         bot_ui.UI.refresh_card(self.ui)
         self.ui.media_api.assert_not_called()
-        self.press('finishpic:' + pid)
+        self.report(gcode_state='RUNNING', subtask_name='next', mc_percent=0)
+        self.press('finishpic:' + pid, mid=42)
         self.assertEqual(self.ui.media_api.call_args.args[0], b'finished print')
         self.w.client.publish.assert_not_called()
 
@@ -688,21 +697,18 @@ class WatchdogTests(unittest.TestCase):
         self.assertNotIn('700', caption)
         self.assertNotIn('осталось', caption)
 
-    def test_finish_fallback_when_telegram_cannot_edit_is_compact(self):
+    def test_finish_still_queues_card_if_editing_the_pin_fails(self):
         filament.add('PLA', '5E43B7', 250, 'Purple')
-        self.complete_with_camera()
+        pid = self.complete_with_camera()
         self.ui.media_api.return_value = {'ok': False, 'description': 'No response'}
         self.w.flush_incident()
-        self.notify.assert_called_once()
-        head, message, photo, buttons = self.notify.call_args.args
-        self.assertIn('готова', head)
+        self.finish_queue.enqueue.assert_called_once()
+        message, image, buttons = self.finish_queue.enqueue.call_args.args
         self.assertIn('Purple', message)
-        self.assertNotIn('5E43B7', message)
-        self.assertNotIn('<b>', message)
-        self.assertEqual(Path(photo).read_bytes(), b'finished print')
-        self.assertIsNone(buttons)
-        self.finish_queue.enqueue.assert_not_called()
-        self.local_notice.assert_not_called()
+        self.assertEqual(image, b'card')
+        self.assertIn('finishpic:' + pid, str(buttons))
+        self.notify.assert_not_called()
+        self.local_notice.assert_called_once()
 
     def test_finish_push_is_not_replayed_on_reconnect_or_periodic_card_refresh(self):
         self.complete_with_camera()
@@ -714,13 +720,23 @@ class WatchdogTests(unittest.TestCase):
         self.report(gcode_state='IDLE')
         self.report(gcode_state='FINISH')
         self.w.flush_incident()
-        self.finish_queue.enqueue.assert_called_once_with('✅ Готово', None, None)
+        self.finish_queue.enqueue.assert_called_once()
+        self.assertEqual(self.finish_queue.enqueue.call_args.args[1], b'card')
         self.notify.assert_not_called()
         self.assertEqual(len(filament.rows()), 1)
 
-    def test_finish_without_card_or_ui_still_notifies(self):
+    def test_finish_without_pin_still_queues_the_card(self):
         self.complete_with_camera()
         self.ui.card = None
+        self.w.flush_incident()
+        self.finish_queue.enqueue.assert_called_once()
+        self.assertEqual(self.finish_queue.enqueue.call_args.args[1], b'card')
+        self.ui.media_api.assert_not_called()
+        self.notify.assert_not_called()
+
+    def test_finish_without_ui_still_notifies(self):
+        self.complete_with_camera()
+        self.w.ui = None
         self.w.flush_incident()
         self.notify.assert_called_once()
         self.assertIn('без списания', self.notify.call_args.args[1])
@@ -734,6 +750,13 @@ class WatchdogTests(unittest.TestCase):
         self.notify.assert_not_called()
         self.ui.media_api.assert_not_called()
         method, fields = self.ui.api.call_args.args
+        self.finish_queue.enqueue.assert_called_once()
+        text, image, buttons = self.finish_queue.enqueue.call_args.args
+        self.assertIsNone(image)
+        self.assertIn('Box', text)
+        self.assertIn('без списания', text)
+        self.assertNotIn('finishpic:', str(buttons))
+        self.assertNotIn("'photo'", str(buttons))
         self.assertEqual(method, 'editMessageText')
         self.assertIn('Готово', fields['text'])
         self.assertIn('без списания', fields['text'])
@@ -760,9 +783,11 @@ class WatchdogTests(unittest.TestCase):
         self.w.flush_incident()
         self.assertNotEqual(self.w.job['task'], 'box')
         self.ui.media_api.assert_not_called()
-        self.notify.assert_called_once()
-        self.assertIn('Box', self.notify.call_args.args[1])
-        self.assertIsNone(self.notify.call_args.args[2])
+        self.notify.assert_not_called()
+        self.finish_queue.enqueue.assert_called_once()
+        self.assertEqual(self.finish_queue.enqueue.call_args.args[1], b'card')
+        self.assertNotIn('finishpic:', str(self.finish_queue.enqueue.call_args.args[2]))
+        self.assertEqual(bot_ui.panel_art.status_card.call_args.args[:2], ('FINISH', 'Box'))
 
     def test_hms_is_not_silenced_when_finish_arrives_at_the_same_time(self):
         self.complete_with_camera()

@@ -24,7 +24,16 @@ class Delivery:
         ident = uuid.uuid4().hex
         item = {'id': ident, 'created': time.time(), 'attempts': 0, 'text': text, 'buttons': buttons}
         image = self.directory / (ident + '.photo')
-        if photo and os.path.isfile(photo):
+        # Rendered cards are JPEG bytes. Camera files keep their capture time.
+        if isinstance(photo, bytes):
+            try:
+                with os.fdopen(os.open(image, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
+                    f.write(photo)
+                item['rendered'] = True
+            except OSError:
+                image.unlink(missing_ok=True)
+                raise
+        elif photo and os.path.isfile(photo):
             try:
                 shutil.copy2(photo, image)
                 image.chmod(0o600)
@@ -84,7 +93,10 @@ class Delivery:
                 return True
             if item.get('next', 0) > now: continue
             try:
-                self.send(item['text'], item.get('photo'), item.get('buttons'))
+                photo = item.get('photo')
+                if photo and item.get('rendered'):
+                    photo = Path(photo).read_bytes()
+                self.send(item['text'], photo, item.get('buttons'))
             except Exception as error:
                 item['attempts'] += 1
                 delay = min(900, 2 ** min(item['attempts'], 10))

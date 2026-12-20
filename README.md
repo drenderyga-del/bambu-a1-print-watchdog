@@ -39,9 +39,9 @@ The Telegram chat also holds a pinned card with the live print status and keeps 
    If you press Resume, the watchdog treats that frame as normal for the rest of this print.
 3. **Telegram.** The pinned card updates every minute. When the print finishes, it shows elapsed time,
    usage and remaining weight per spool. Open the saved final frame with “Фото результата”.
-   After updating the card the bot sends a short “✅ Готово” message for phone notifications.
-   If the card update fails, that message contains the print summary instead. Pauses, errors
-   and camera monitoring outages still trigger separate alerts.
+   The bot also sends the final card as a new message at the bottom of the chat. It keeps that
+   print’s results when another job starts. If rendering fails, the bot sends a text summary.
+   Pauses, errors and camera monitoring outages still trigger separate alerts.
 4. **Spools.** You keep a list of spools in the bot. When a print finishes, the watchdog reads the print weight
    from the sliced 3mf and subtracts it from the spool that is on the printer.
 5. **Self-recovery.** On macOS a long-running process sometimes loses its route to devices on the local network

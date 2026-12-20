@@ -82,10 +82,15 @@ def telegram(text, photo=None, buttons=None, *, strict=False):
         return
     base = f'https://api.telegram.org/bot{tg["token"]}/'
     try:
-        if photo and os.path.exists(photo) and time.time() - os.path.getmtime(photo) > 180:
-            text += f'\n(кадр от {datetime.fromtimestamp(os.path.getmtime(photo)):%d.%m %H:%M}, свежий снять не удалось)'
-        if photo and os.path.exists(photo):
+        jpeg = None
+        if isinstance(photo, bytes):
+            jpeg = photo
+        elif photo and os.path.exists(photo):
+            captured = os.path.getmtime(photo)
+            if time.time() - captured > 180:
+                text += f'\n(кадр от {datetime.fromtimestamp(captured):%d.%m %H:%M}, свежий снять не удалось)'
             with open(photo, 'rb') as image: jpeg = image.read()
+        if jpeg:
             b = uuid.uuid4().hex
             body = (f'--{b}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{tg["chat_id"]}\r\n'
                     f'--{b}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{text[:1000]}\r\n'
@@ -564,13 +569,12 @@ class Watch:
             # Archiving the photo and alerting the Mac are independent of Telegram.
             result = print_history.details(HERE, inc.get('print_id'))
             body = bot_ui.finish_text(name, result)
-            delivered = False
-            if self.ui:
-                try: delivered = self.ui.finish_card(inc.get('print_id'))
-                except Exception as e: log('Не удалось обновить карточку:', type(e).__name__)
-            if delivered:
-                important('✅ Готово')
+            if self.ui and result.get('state') == 'FINISH':
+                # Use the archived job even if a new print started during aggregation.
+                important(*self.ui.finish_notification(name, result))
                 local_notice(head, body)
+                try: self.ui.finish_card(inc.get('print_id'))
+                except Exception as e: log('Не удалось обновить карточку:', type(e).__name__)
                 return
         notify(head, body, photo, kb)
 

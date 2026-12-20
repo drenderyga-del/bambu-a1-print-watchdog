@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import tempfile
@@ -5,6 +6,9 @@ import unittest
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
+from unittest.mock import patch
+
+import monitor
 from delivery import Delivery
 
 
@@ -27,6 +31,54 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(Delivery(queue, lambda *args: sent.append(args)).step())
         self.assertEqual(sent, [('hello', entry['photo'], {'inline_keyboard': []})])
         self.assertFalse((queue / (ident + '.json')).exists())
+
+    def test_rendered_card_survives_offline_retry_and_restart(self):
+        queue = self.root / 'queue'
+        def offline(*args):
+            raise URLError('offline')
+        d = Delivery(queue, offline)
+        kb = {'inline_keyboard': [[{'text': 'Катушки', 'callback_data': 'spools+'}]]}
+        ident = d.enqueue('✅ Готово', b'jpeg', kb)
+        image = queue / (ident + '.photo')
+        self.assertEqual(image.stat().st_mode & 0o777, 0o600)
+        d.step(now=100)
+        sent = []
+        restarted = Delivery(queue, lambda *args: sent.append(args))
+        self.assertTrue(restarted.step(now=500))
+        self.assertEqual(sent, [('✅ Готово', b'jpeg', kb)])
+        self.assertFalse(image.exists())
+        self.assertFalse(restarted.step(now=501))
+
+    def test_delayed_card_is_one_photo_message_without_stale_camera_warning(self):
+        config = self.root / 'telegram.json'
+        config.write_text(json.dumps({'token': 'test', 'chat_id': 42}))
+        queue = self.root / 'queue'
+        d = Delivery(queue, lambda *args: monitor.telegram(*args, strict=True))
+        kb = {'inline_keyboard': [[{'text': 'Катушки', 'callback_data': 'spools+'}]]}
+        ident = d.enqueue('✅ Готово\n🟣 Purple', b'\xff\xd8\x00card', kb)
+        os.utime(queue / (ident + '.photo'), (1, 1))
+        with patch.object(monitor, 'TG_FILE', str(config)), patch(
+                'urllib.request.urlopen', return_value=io.BytesIO(b'{"ok":true}')) as send:
+            self.assertTrue(d.step())
+            self.assertFalse(d.step())
+        send.assert_called_once()
+        req = send.call_args.args[0]
+        self.assertTrue(req.full_url.endswith('/sendPhoto'))
+        self.assertIn(b'\xff\xd8\x00card', req.data)
+        self.assertIn('✅ Готово\n🟣 Purple'.encode(), req.data)
+        self.assertIn(b'spools+', req.data)
+        self.assertNotIn('кадр от'.encode(), req.data)
+
+    def test_old_camera_photo_still_has_capture_warning(self):
+        config = self.root / 'telegram.json'
+        config.write_text(json.dumps({'token': 'test', 'chat_id': 42}))
+        image = self.root / 'old.jpg'
+        image.write_bytes(b'frame')
+        os.utime(image, (1, 1))
+        with patch.object(monitor, 'TG_FILE', str(config)), patch(
+                'urllib.request.urlopen', return_value=io.BytesIO(b'{"ok":true}')) as send:
+            monitor.telegram('warning', image, strict=True)
+        self.assertIn('кадр от'.encode(), send.call_args.args[0].data)
 
     def test_retries_network_and_uses_429_retry_after(self):
         calls = []

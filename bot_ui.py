@@ -125,11 +125,29 @@ def finish_lines(result):
     return '\n'.join(lines) or 'Нет данных о расходе.'
 
 
+def finish_info(task, result):
+    name, plate = friendly_name(result.get('task') or task)
+    elapsed = duration(result['minutes']) if 'minutes' in result else 'Готово'
+    end = 'Завершено в ' + result['end'][11:16] if result.get('end') else ''
+    return 'FINISH', name, 100, elapsed, end, plate
+
+
+def finish_keyboard(result):
+    row = [btn('Катушки', 'spools+')]
+    if result.get('photo'):
+        row.insert(0, btn('Фото результата', 'finishpic:' + result['print_id']))
+    return {'inline_keyboard': [row]}
+
+
+def finish_summary(result):
+    return html.unescape(re.sub(r'</?b>', '', finish_lines(result)))
+
+
 def finish_text(task, result):
     name, plate = friendly_name(task)
     title = ' · '.join(filter(None, (name, plate)))
     if 'minutes' in result: title += ' · ' + duration(result['minutes'])
-    return title + '\n' + html.unescape(re.sub(r'</?b>', '', finish_lines(result)))
+    return title + '\n' + finish_summary(result)
 
 
 def pages(action, page, count, size):
@@ -341,10 +359,7 @@ class UI:
         gs = st.get('gcode_state')
         result = self.finished() if result is None else result
         if gs == 'FINISH' or result:
-            name, plate = friendly_name(result.get('task') or st.get('subtask_name'))
-            elapsed = duration(result['minutes']) if 'minutes' in result else 'Готово'
-            end = 'Завершено в ' + result['end'][11:16] if result.get('end') else ''
-            return 'FINISH', name, 100, elapsed, end, plate
+            return finish_info(st.get('subtask_name'), result)
         active = gs in ('RUNNING', 'PREPARE', 'PAUSE')
         rem = st.get('mc_remaining_time')
         remain = duration(rem) if rem is not None and rem > 0 else 'Расчёт времени'
@@ -388,9 +403,7 @@ class UI:
     def card_kb(self, control_id, result=None):
         gs = self.w.state.get('gcode_state')
         result = self.finished() if result is None else result
-        if result.get('photo'):
-            return {'inline_keyboard': [[btn('Фото результата', 'finishpic:' + result['print_id']),
-                                         btn('Катушки', 'spools+')]]}
+        if result.get('photo'): return finish_keyboard(result)
         row = [btn('Фото', 'photo')]
         if control_id and gs == 'RUNNING':
             row.append(btn('Пауза', f'pause?:{control_id}'))
@@ -438,16 +451,22 @@ class UI:
             self.api('pinChatMessage', {'chat_id': self.chat, 'message_id': mid, 'disable_notification': True})
             if old: self.api('unpinChatMessage', {'chat_id': self.chat, 'message_id': old})
 
+    def finish_notification(self, task, result):
+        try: image = panel_art.status_card(*finish_info(task, result))
+        except (ValueError, OSError, TypeError, AttributeError) as e:
+            self.log('Не удалось нарисовать итоговую карточку:', type(e).__name__)
+            image = None
+        caption = finish_summary(result) if image else finish_text(task, result)
+        return '✅ Готово\n' + caption, image, finish_keyboard(result)
+
     def finish_card(self, print_id):
-        # Only suppress the separate alert when this job's final card is visible.
+        # The standalone receipt is already queued. Only edit this job's live pin.
         with self.card_lock:
-            if not self.card or not print_id: return False
+            if not self.card or not print_id: return
             response = self.render_card(edit=self.card, finished_id=print_id)
-            if response is None or response.get('ok') or 'not modified' in response.get('description', ''):
-                return True
-            if any(x in response.get('description', '') for x in ('not found', "can't be edited")):
+            if response and not response.get('ok') and any(
+                    x in response.get('description', '') for x in ('not found', "can't be edited")):
                 self.card = None
-            return False
 
     def refresh_card(self):
         if not self.card: return
