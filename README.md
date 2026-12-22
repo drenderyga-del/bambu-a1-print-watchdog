@@ -65,6 +65,11 @@ With the defaults, the first five layers and uncertain results get checks every 
 interval is 180 seconds. After three clear checks, prints with at least 30 minutes left can go to 360 seconds.
 Checks run on frame capture cycles. Network and model latency may increase these times.
 
+During a manual spool change, Telegram prompts explain when to remove the filament, feed it
+or check the nozzle. They omit the previous job and bed photo once printing has ended.
+Filament alerts stay active during printing. Raw codes are logged. Unrecognized codes appear
+in the message with the Bambu Studio description when available.
+
 Important alerts and their photos are queued locally in `.outbox/` until delivered. Temporary errors
 are retried up to 12 attempts or 24 hours. An ambiguous timeout can cause a duplicate. Keep this directory
 private. Clear it before changing the bot's destination chat. Telegram commands are never queued.

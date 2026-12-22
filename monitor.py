@@ -1,7 +1,7 @@
 import json, os, re, secrets, shutil, socket, ssl, struct, subprocess, sys, threading, time
 from datetime import datetime
 import paho.mqtt.client as mqtt
-import filament, bot_ui, inspection, print_history, spool_choice
+import filament, bot_ui, inspection, print_history, printer_alerts, spool_choice
 from delivery import Delivery
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -135,12 +135,6 @@ def local_notice(title, text):
 
 
 _HMS = None
-TOPICS = [(r'закончил|пуст|run ?out', '🧵 Закончился пластик на катушке.',
-           'Вставьте новую катушку, заправьте пруток и нажмите «Продолжить».'),
-          (r'запута|застрял|заклин|tangl|stuck', '🧶 Пруток запутался или застрял на катушке.',
-           'Распутайте пруток, проверьте, что катушка крутится, и нажмите «Продолжить».'),
-          (r'экструз|выдавлен|засор|clog', '💧 Пластик плохо выходит из сопла.',
-           'Проверьте сопло и подачу прутка, потом нажмите «Продолжить».')]
 
 
 def hms_text(code):
@@ -154,7 +148,7 @@ def hms_text(code):
         for name in order:
             for d in dirs:
                 try:
-                    data = json.load(open(os.path.join(d, name))).get('data', {})
+                    with open(os.path.join(d, name)) as f: data = json.load(f).get('data', {})
                 except (OSError, ValueError):
                     continue
                 for sect in data.values():
@@ -164,8 +158,13 @@ def hms_text(code):
     return _HMS.get(code.upper())
 
 
-def fmt_code(code):
-    return '-'.join(code[i:i + 4] for i in range(0, len(code), 4))
+def print_context(st):
+    name = bot_ui.friendly_name(st['subtask_name'])[0] if st.get('subtask_name') else ''
+    parts = [bot_ui.short(name, 46)]
+    if st.get('mc_percent') is not None: parts.append(f"{st['mc_percent']}%")
+    if st.get('layer_num') and st.get('total_layer_num'):
+        parts.append(f"слой {st['layer_num']}/{st['total_layer_num']}")
+    return ' · '.join(filter(None, parts))
 
 
 def restart():
@@ -438,11 +437,11 @@ class Watch:
                 self.seeded = True; self.prev_err = err
                 self.prev_codes = {f'{h.get("attr", 0):08X}{h.get("code", 0):08X}' for h in st.get('hms', [])}
             if err and err != self.prev_err:
-                c = f'{err:08X}'; self.incident(line=f'{hms_text(c) or "ошибка принтера"} ({fmt_code(c)})')
+                self.incident(code=f'{err:08X}')
             self.prev_err = err
             codes = {f'{h.get("attr", 0):08X}{h.get("code", 0):08X}' for h in st.get('hms', [])}
-            for c in sorted(codes - self.prev_codes):
-                self.incident(line=f'{hms_text(c) or "предупреждение принтера"} ({fmt_code(c)})')
+            for code in sorted(codes - self.prev_codes):
+                self.incident(code=code)
             self.prev_codes = codes
             # The CLI can read the status concurrently with every MQTT update.
             status = os.path.join(HERE, 'status.json')
@@ -509,14 +508,20 @@ class Watch:
                  '❗️ Принтер отклонил паузу (нужен Developer Mode), остановите сами' if auto and rejected else
                  '❗️ Не удалось поставить паузу' if auto else '⚠️ Похоже на сбой')
         action = 'Если всё в порядке, нажмите «Продолжить».' if ok else 'Проверьте принтер.'
-        notify(title, f'{st.get("subtask_name") or ""} · {st.get("mc_percent")}%, слой {st.get("layer_num")}/'
-               f'{st.get("total_layer_num")}\n\nCodex: {reason}\n\n{action}',
+        notify(title, f'{reason}\n\n{action}\n\n{print_context(st)}',
                frame, bot_ui.pause_keyboard(paused_id) if ok else None)
 
-    def incident(self, line=None, state=None, extra=None):
+    def incident(self, line=None, state=None, extra=None, *, code=None):
+        if code:
+            label = printer_alerts.fmt_code(code)
+            log('Код принтера', label)
+            if self.job and not self.job['done']:
+                self.event(f'{hms_text(code) or "Сообщение принтера"} ({label})')
         if line: self.event(line)
         with self.inc_lock:
-            if not self.inc: self.inc = {'lines': [], 'state': None, 'timer': None}
+            if not self.inc:
+                self.inc = {'lines': [], 'codes': set(), 'state': None, 'timer': None, 'snapshot': dict(self.state)}
+            if code: self.inc['codes'].add(code)
             if line and line not in self.inc['lines']: self.inc['lines'].append(line)
             if state:
                 self.inc['state'] = state
@@ -534,28 +539,32 @@ class Watch:
         if not inc: return
         st = inc.get('snapshot', self.state); gs = inc['state'] or st.get('gcode_state')
         if inc['state'] == 'PAUSE' and inc['control_id'] != self.control_id: return
-        name = st.get('subtask_name') or ''; pct = st.get('mc_percent') or 0
-        head = {'PAUSE': '⏸ Принтер на паузе', 'FAILED': '⛔️ Печать остановлена',
-                'FINISH': '✅ Печать готова'}.get(inc['state'] or '', '⚠️ Принтер сообщает о проблеме')
-        sub = name if inc['state'] == 'FINISH' else f'{name} · {pct}%, слой {st.get("layer_num")}/{st.get("total_layer_num")}'
-        lines, codes, hints = [], [], []
-        for l in inc['lines']:
-            m = re.match(r'(.*) \(([0-9A-F-]+)\)$', l)
-            text, code = (m.group(1), m.group(2)) if m else (l, None)
-            if code: codes.append(code)
-            topic = next((t for t in TOPICS if re.search(t[0], text, re.I)), None)
-            if topic:
-                if topic[1] not in lines: lines.append(topic[1]); hints.append(topic[2])
-            elif text not in lines and not (hints and code):
-                lines.append(text)
-        body = sub + ('\n\n' + '\n'.join(lines) if lines else '')
-        if gs == 'PAUSE' and (hints or lines):
-            body += '\n\n' + (hints[0] if hints else 'Посмотрите на принтер, поправьте и нажмите «Продолжить».')
-        if inc.get('extra'): body += '\n\n' + inc['extra']
-        if codes: body += f'\n\nкод {", ".join(codes)}'
-        kb = bot_ui.pause_keyboard(inc['control_id']) if gs == 'PAUSE' and inc['control_id'] else None
+        name = st.get('subtask_name') or ''
+        codes = inc.get('codes', set())
+        cancelled = inc['state'] == 'FAILED' and '0300400C' in codes
+        head, notes, prompt_only = printer_alerts.describe(codes - {'0300400C'} if cancelled else codes, gs, hms_text)
+        notes.extend(inc['lines'])
+        if inc['state'] == 'FINISH' and prompt_only and not inc['lines']:
+            # Manual unloading may start within the eight-second completion window.
+            notify(head, '\n\n'.join(notes), None, None)
+            notes = []
+        complete = inc['state'] == 'FINISH' and not notes
+        active = gs in ('RUNNING', 'PREPARE', 'PAUSE')
+        if inc['state'] == 'FAILED':
+            head = '⛔️ Печать отменена' if cancelled else '⛔️ Печать остановлена'
+        elif gs == 'PAUSE':
+            head = '⏸ Печать на паузе'
+            if not notes: notes.append('Проверьте принтер. Если всё в порядке, нажмите «Продолжить».')
+        elif complete:
+            head = '✅ Печать готова'
+        if active or inc['state'] in ('FAILED', 'FINISH'):
+            notes.append(print_context(st))
+        if inc.get('extra'): notes.append(inc['extra'])
+        body = '\n\n'.join(filter(None, notes))
+        current = inc['control_id'] == self.control_id
+        kb = bot_ui.pause_keyboard(inc['control_id']) if gs == 'PAUSE' and current and inc['control_id'] else None
         photo = None
-        if gs in ('RUNNING', 'PAUSE', 'PREPARE', 'FINISH', 'FAILED') and inc['control_id'] == self.control_id:
+        if current and (active or inc['state'] in ('FINISH', 'FAILED')):
             try:
                 photo = save_frame(grab_frame(self.ip, self.code))
                 if inc['control_id'] != self.control_id: photo = None
@@ -565,7 +574,7 @@ class Watch:
         if photo and inc.get('print_id'):
             try: print_history.save_photo(HERE, inc['print_id'], photo, int(CFG.get('history_photos', 100)))
             except (OSError, ValueError) as e: log('Не удалось сохранить фото истории:', type(e).__name__)
-        if inc['state'] == 'FINISH' and not inc['lines']:
+        if complete:
             # Archiving the photo and alerting the Mac are independent of Telegram.
             result = print_history.details(HERE, inc.get('print_id'))
             body = bot_ui.finish_text(name, result)

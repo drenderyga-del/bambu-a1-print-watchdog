@@ -604,6 +604,134 @@ class WatchdogTests(unittest.TestCase):
         self.w.check_supply()
         self.assertNotIn('warned_spool', self.w.job)
 
+    def collect_alerts(self, state='FINISH'):
+        self.w.job['done'] = state in ('FINISH', 'IDLE')
+        self.report(gcode_state=state, subtask_name='Wibble_Stand_print_h70,lwg0,wx4,ww17',
+                    mc_percent=100, layer_num=539, total_layer_num=539)
+        self.mocked(monitor.threading, 'Timer')
+        self.mocked(monitor, 'save_frame', return_value='frame.jpg')
+        self.mocked(monitor, 'hms_text', return_value=None)
+        self.w.incident = monitor.Watch.incident.__get__(self.w)
+
+    def test_unload_after_finish_is_one_instruction_without_old_print_or_photo(self):
+        self.collect_alerts()
+        self.report(print_error=0x07FFC003)
+        self.report(hms=[{'attr': 0x12FF2000, 'code': 0x00020004}])
+        self.w.flush_incident()
+        self.notify.assert_called_once()
+        title, body, photo, kb = self.notify.call_args.args
+        self.assertIn('Выгрузка', title)
+        self.assertIn('катушк', body)
+        for word in ('Wibble', '539', '100%', '07FF', '12FF', 'AMS', 'проблем'):
+            self.assertNotIn(word, title + body)
+        self.assertIsNone(photo)
+        self.assertIsNone(kb)
+        monitor.grab_frame.assert_not_called()
+        self.assertEqual(len(filament.rows()), 0)
+
+    def test_load_prompt_beats_empty_sensor_in_either_order(self):
+        self.collect_alerts('IDLE')
+        sensor = {'hms': [{'attr': 0x12FF2000, 'code': 0x00020002}]}
+        check = {'print_error': 0x07FF8007}
+        for first, second in ((sensor, check), (check, sensor)):
+            self.report(**first)
+            self.report(**second)
+            self.report(**second)
+            self.w.flush_incident()
+            self.notify.assert_called_once()
+            title, body, photo, kb = self.notify.call_args.args
+            self.assertIn('Загрузка', title)
+            for word in ('сопла', '«Готово»', '«Повторить»'):
+                self.assertIn(word, body)
+            for word in ('Wibble', 'закончился', 'ошибк', '12FF', '07FF', 'слой'):
+                self.assertNotIn(word, title + body)
+            self.assertIsNone(photo)
+            self.assertIsNone(kb)
+            self.notify.reset_mock()
+            self.report(print_error=0, hms=[])
+        monitor.grab_frame.assert_not_called()
+        self.w.client.publish.assert_not_called()
+
+    def test_idle_sensor_alone_does_not_claim_an_empty_spool(self):
+        self.collect_alerts()
+        self.report(hms=[{'attr': 0x12FF2000, 'code': 0x00020002}])
+        self.w.flush_incident()
+        title, body, photo, kb = self.notify.call_args.args
+        self.assertIn('нить', (title + body).lower())
+        self.assertNotIn('закончился', title + body)
+        self.assertIsNone(photo)
+
+    def test_pause_with_runout_still_has_active_job_photo_and_controls(self):
+        self.collect_alerts('RUNNING')
+        self.report(gcode_state='PAUSE', mc_percent=44, layer_num=220, print_error=0x07FF8011,
+                    hms=[{'attr': 0x12FF2000, 'code': 0x00020002}])
+        self.w.flush_incident()
+        title, body, photo, kb = self.notify.call_args.args
+        self.assertIn('пауз', title.lower())
+        self.assertIn('Закончился пластик', body)
+        self.assertIn('Wibble Stand', body)
+        self.assertIn('44%', body)
+        self.assertNotIn('_print_', body)
+        self.assertNotIn('07FF', body)
+        self.assertEqual(photo, 'frame.jpg')
+        self.assertEqual(kb, bot_ui.pause_keyboard(self.w.control_id))
+
+    def test_unrelated_alarm_is_not_lost_next_to_filament_prompt(self):
+        self.collect_alerts()
+        monitor.hms_text.side_effect = lambda code: 'Неисправен датчик.' if code == '0300400000010001' else None
+        self.report(print_error=0x07FF8007, hms=[{'attr': 0x03004000, 'code': 0x00010001}])
+        self.w.flush_incident()
+        text = ' '.join(' '.join(c.args[:2]) for c in self.notify.call_args_list)
+        self.assertIn('Неисправен датчик', text)
+        self.assertIn('0300-4000-0001-0001', text)
+        self.assertIn('Повторить', text)
+        self.assertNotIn('Wibble', text)
+
+    def test_active_sensor_warning_survives_a_simultaneous_nozzle_prompt(self):
+        self.collect_alerts('RUNNING')
+        self.report(gcode_state='PAUSE', print_error=0x07FFC00A,
+                    hms=[{'attr': 0x12FF2000, 'code': 0x00020002}])
+        self.w.flush_incident()
+        title, body, _, kb = self.notify.call_args.args
+        self.assertIn('пауз', title.lower())
+        self.assertIn('не видит нить', body)
+        self.assertIn('«Продолжить» на принтере', body)
+        self.assertNotIn('«Готово»', body)
+        self.assertEqual(kb, bot_ui.pause_keyboard(self.w.control_id))
+
+    def test_cutter_warning_is_not_mistaken_for_a_tangled_spool(self):
+        self.collect_alerts()
+        monitor.hms_text.return_value = 'Нож застрял.'
+        self.report(print_error=0x07FF8002)
+        self.w.flush_incident()
+        title, body, photo, kb = self.notify.call_args.args
+        self.assertIn('Нож застрял', body)
+        self.assertNotIn('катушк', body)
+        self.assertIsNone(photo)
+
+    def test_cancelled_print_is_named_once_without_raw_task_and_code(self):
+        self.collect_alerts('RUNNING')
+        self.report(gcode_state='FAILED', print_error=0x0300400C)
+        self.w.flush_incident()
+        title, body, _, kb = self.notify.call_args.args
+        self.assertIn('отменена', title)
+        self.assertIn('Wibble Stand', body)
+        self.assertNotIn('0300', body)
+        self.assertNotIn('lwg0', body)
+        self.assertIsNone(kb)
+
+    def test_finish_during_load_prompt_keeps_the_receipt(self):
+        self.complete_with_camera()
+        self.mocked(monitor, 'hms_text', return_value=None)
+        self.report(print_error=0x07FF8007)
+        self.w.flush_incident()
+        self.finish_queue.enqueue.assert_called_once()
+        self.assertEqual(self.finish_queue.enqueue.call_args.args[1], b'card')
+        self.notify.assert_called_once()
+        self.assertIn('Загрузка', self.notify.call_args.args[0])
+        self.assertIsNone(self.notify.call_args.args[2])
+        monitor.grab_frame.assert_called_once()
+
     def complete_with_camera(self):
         self.finish_queue = self.mocked(monitor, 'OUTBOX', Mock())
         self.mocked(monitor.threading, 'Timer')
