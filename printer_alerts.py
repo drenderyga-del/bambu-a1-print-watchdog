@@ -4,6 +4,8 @@ UNLOAD = {'07FF8003', '07FFC003', '07FFC008', '12FF200000020004'}
 INSERT = {'07FF8006', '07FFC006', '07FFC009'}
 CHECK_NOZZLE = {'07FF8007': 'Готово', '07FFC00A': 'Продолжить'}
 NO_FILAMENT = {'12FF200000020001', '12FF200000020002'}
+# During manual spool changes the empty sensor may arrive in a separate MQTT report.
+MANUAL_CODES = UNLOAD | INSERT | set(CHECK_NOZZLE) | NO_FILAMENT
 RUNOUT = {'07FF8011', '07FF8030', '07FFC030'}
 WARNINGS = {
     '0300400C': 'Задание отменено.',
@@ -22,8 +24,10 @@ def fmt_code(code):
 
 
 def describe(codes, state, lookup):
-    """Return a title, instructions and whether these are only manual filament prompts."""
+    """Keep actual faults even when they arrive alongside manual spool prompts."""
     remaining = set(codes)
+    if state in ('IDLE', 'FINISH', 'FAILED'):
+        remaining -= MANUAL_CODES
     steps = []
     title = '⚠️ Проверьте принтер'
     if remaining & UNLOAD:
@@ -40,9 +44,6 @@ def describe(codes, state, lookup):
         else:
             steps.append('Вставьте нить в трубку до упора. Дальше следуйте подсказкам на экране принтера.')
         remaining.difference_update(INSERT, CHECK_NOZZLE)
-        # A1 reports an empty sensor while the user is feeding a new spool.
-        if state in ('IDLE', 'FINISH', 'FAILED'):
-            remaining -= NO_FILAMENT
 
     warnings = []
     if remaining & RUNOUT:
@@ -58,4 +59,4 @@ def describe(codes, state, lookup):
             text = f'{detail}\nКод {fmt_code(code)}'
         if text not in warnings: warnings.append(text)
     if warnings: title = '⚠️ Проверьте принтер'
-    return title, warnings + steps, bool(steps) and not warnings
+    return title, warnings + steps

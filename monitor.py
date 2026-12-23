@@ -542,12 +542,9 @@ class Watch:
         name = st.get('subtask_name') or ''
         codes = inc.get('codes', set())
         cancelled = inc['state'] == 'FAILED' and '0300400C' in codes
-        head, notes, prompt_only = printer_alerts.describe(codes - {'0300400C'} if cancelled else codes, gs, hms_text)
+        head, notes = printer_alerts.describe(codes - {'0300400C'} if cancelled else codes, gs, hms_text)
         notes.extend(inc['lines'])
-        if inc['state'] == 'FINISH' and prompt_only and not inc['lines']:
-            # Manual unloading may start within the eight-second completion window.
-            notify(head, '\n\n'.join(notes), None, None)
-            notes = []
+        if not notes and not inc['state'] and not inc.get('extra'): return
         complete = inc['state'] == 'FINISH' and not notes
         active = gs in ('RUNNING', 'PREPARE', 'PAUSE')
         if inc['state'] == 'FAILED':

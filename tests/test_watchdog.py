@@ -605,7 +605,7 @@ class WatchdogTests(unittest.TestCase):
         self.assertNotIn('warned_spool', self.w.job)
 
     def collect_alerts(self, state='FINISH'):
-        self.w.job['done'] = state in ('FINISH', 'IDLE')
+        self.w.job['done'] = state in ('FINISH', 'IDLE', 'FAILED')
         self.report(gcode_state=state, subtask_name='Wibble_Stand_print_h70,lwg0,wx4,ww17',
                     mc_percent=100, layer_num=539, total_layer_num=539)
         self.mocked(monitor.threading, 'Timer')
@@ -613,53 +613,43 @@ class WatchdogTests(unittest.TestCase):
         self.mocked(monitor, 'hms_text', return_value=None)
         self.w.incident = monitor.Watch.incident.__get__(self.w)
 
-    def test_unload_after_finish_is_one_instruction_without_old_print_or_photo(self):
+    def test_unload_after_finish_is_silent(self):
         self.collect_alerts()
         self.report(print_error=0x07FFC003)
         self.report(hms=[{'attr': 0x12FF2000, 'code': 0x00020004}])
         self.w.flush_incident()
-        self.notify.assert_called_once()
-        title, body, photo, kb = self.notify.call_args.args
-        self.assertIn('Выгрузка', title)
-        self.assertIn('катушк', body)
-        for word in ('Wibble', '539', '100%', '07FF', '12FF', 'AMS', 'проблем'):
-            self.assertNotIn(word, title + body)
-        self.assertIsNone(photo)
-        self.assertIsNone(kb)
+        self.notify.assert_not_called()
+        self.local_notice.assert_not_called()
         monitor.grab_frame.assert_not_called()
         self.assertEqual(len(filament.rows()), 0)
 
-    def test_load_prompt_beats_empty_sensor_in_either_order(self):
+    def test_load_is_silent_even_when_the_sensor_arrives_separately(self):
         self.collect_alerts('IDLE')
         sensor = {'hms': [{'attr': 0x12FF2000, 'code': 0x00020002}]}
         check = {'print_error': 0x07FF8007}
         for first, second in ((sensor, check), (check, sensor)):
             self.report(**first)
-            self.report(**second)
+            self.w.flush_incident()
             self.report(**second)
             self.w.flush_incident()
-            self.notify.assert_called_once()
-            title, body, photo, kb = self.notify.call_args.args
-            self.assertIn('Загрузка', title)
-            for word in ('сопла', '«Готово»', '«Повторить»'):
-                self.assertIn(word, body)
-            for word in ('Wibble', 'закончился', 'ошибк', '12FF', '07FF', 'слой'):
-                self.assertNotIn(word, title + body)
-            self.assertIsNone(photo)
-            self.assertIsNone(kb)
-            self.notify.reset_mock()
             self.report(print_error=0, hms=[])
+        self.notify.assert_not_called()
         monitor.grab_frame.assert_not_called()
         self.w.client.publish.assert_not_called()
 
-    def test_idle_sensor_alone_does_not_claim_an_empty_spool(self):
-        self.collect_alerts()
+    def test_insert_and_check_after_cancellation_are_silent(self):
+        self.collect_alerts('FAILED')
+        self.report(print_error=0x07FFC006)
+        self.report(print_error=0x07FFC00A)
+        self.w.flush_incident()
+        self.notify.assert_not_called()
+
+    def test_no_filament_sensor_during_print_still_warns(self):
+        self.collect_alerts('RUNNING')
         self.report(hms=[{'attr': 0x12FF2000, 'code': 0x00020002}])
         self.w.flush_incident()
-        title, body, photo, kb = self.notify.call_args.args
-        self.assertIn('нить', (title + body).lower())
-        self.assertNotIn('закончился', title + body)
-        self.assertIsNone(photo)
+        self.notify.assert_called_once()
+        self.assertIn('не видит нить', self.notify.call_args.args[1])
 
     def test_pause_with_runout_still_has_active_job_photo_and_controls(self):
         self.collect_alerts('RUNNING')
@@ -684,7 +674,7 @@ class WatchdogTests(unittest.TestCase):
         text = ' '.join(' '.join(c.args[:2]) for c in self.notify.call_args_list)
         self.assertIn('Неисправен датчик', text)
         self.assertIn('0300-4000-0001-0001', text)
-        self.assertIn('Повторить', text)
+        self.assertNotIn('Повторить', text)
         self.assertNotIn('Wibble', text)
 
     def test_active_sensor_warning_survives_a_simultaneous_nozzle_prompt(self):
@@ -727,9 +717,8 @@ class WatchdogTests(unittest.TestCase):
         self.w.flush_incident()
         self.finish_queue.enqueue.assert_called_once()
         self.assertEqual(self.finish_queue.enqueue.call_args.args[1], b'card')
-        self.notify.assert_called_once()
-        self.assertIn('Загрузка', self.notify.call_args.args[0])
-        self.assertIsNone(self.notify.call_args.args[2])
+        self.notify.assert_not_called()
+        self.local_notice.assert_called_once()
         monitor.grab_frame.assert_called_once()
 
     def complete_with_camera(self):
